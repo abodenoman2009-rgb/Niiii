@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/audio/dspMath.test.ts src/timeline/timelineLogic.test.ts",
+    "test": "tsx --test src/audio/dspMath.test.ts src/audio/audioEffectManager.test.ts src/timeline/timelineLogic.test.ts",
     "db:generate": "prisma generate",
     "db:push": "prisma db push"
   },

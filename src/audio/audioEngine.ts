@@ -42,44 +42,73 @@ interface DspGraph {
 
 export class StudioAudioEngine {
   private ctx: AudioContext | null = null;
+  private initPromise: Promise<AudioContext> | null = null;
   private workletReady = false;
   private liveGraph: DspGraph | null = null;
   private analyser: AnalyserNode | null = null;
   private activeSources: Array<{
+    id: number;
     stop: () => void;
     disconnect: () => void;
     setPlaybackRate?: (rate: number) => void;
   }> = [];
+  private nextSourceId = 1;
+  private playbackGeneration = 0;
   private decodedBufferCache = new Map<string, AudioBuffer>();
   private currentParams: DspParams = { ...DEFAULT_DSP_PARAMS };
   private isBypassed = false;
 
   async ensureContext(): Promise<AudioContext> {
-    if (!this.ctx) {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx();
-    }
-    if (this.ctx.state === 'suspended') {
-      await this.ctx.resume();
-    }
-    if (!this.workletReady && this.ctx.audioWorklet) {
-      try {
-        await this.ctx.audioWorklet.addModule('/worklets/dsp-processor.js');
-        this.workletReady = true;
-      } catch (err) {
-        console.warn('AudioWorklet fallback active:', err);
+    if (this.ctx && this.liveGraph) {
+      if (this.ctx.state === 'suspended') {
+        await this.ctx.resume();
       }
+      return this.ctx;
     }
-    if (!this.liveGraph) {
-      this.liveGraph = await this.createDspGraph(this.ctx, true);
-      this.analyser = this.ctx.createAnalyser();
-      this.analyser.fftSize = 1024;
-      this.analyser.smoothingTimeConstant = 0.78;
-      this.liveGraph.output.connect(this.analyser);
-      this.analyser.connect(this.ctx.destination);
-      this.applyParamsToGraph(this.liveGraph, this.currentParams, this.isBypassed);
+
+    if (this.initPromise) {
+      const ctx = await this.initPromise;
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+      return ctx;
     }
-    return this.ctx;
+
+    this.initPromise = (async () => {
+      if (!this.ctx) {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        this.ctx = new AudioCtx();
+      }
+      if (this.ctx.state === 'suspended') {
+        await this.ctx.resume();
+      }
+      if (!this.workletReady && this.ctx.audioWorklet) {
+        try {
+          await this.ctx.audioWorklet.addModule('/worklets/dsp-processor.js');
+          this.workletReady = true;
+        } catch (err) {
+          console.warn('AudioWorklet fallback active:', err);
+        }
+      }
+      if (!this.liveGraph) {
+        this.liveGraph = await this.createDspGraph(this.ctx, true);
+        this.analyser = this.ctx.createAnalyser();
+        this.analyser.fftSize = 1024;
+        this.analyser.smoothingTimeConstant = 0.78;
+        this.liveGraph.output.connect(this.analyser);
+        this.analyser.connect(this.ctx.destination);
+        this.applyParamsToGraph(this.liveGraph, this.currentParams, this.isBypassed, true);
+      }
+      return this.ctx;
+    })();
+
+    try {
+      return await this.initPromise;
+    } finally {
+      this.initPromise = null;
+    }
   }
 
   private async createDspGraph(ctx: BaseAudioContext, isRealtime: boolean): Promise<DspGraph> {
@@ -266,11 +295,21 @@ export class StudioAudioEngine {
     };
   }
 
-  private applyParamsToGraph(graph: DspGraph, params: DspParams, bypass: boolean) {
+  private applyParamsToGraph(
+    graph: DspGraph,
+    params: DspParams,
+    bypass: boolean,
+    immediate = false
+  ) {
     const now = graph.ctx.currentTime;
     const setSmooth = (param: AudioParam, val: number) => {
       try {
-        param.setTargetAtTime(val, now, 0.015);
+        if (immediate) {
+          param.cancelScheduledValues(now);
+          param.setValueAtTime(val, now);
+        } else {
+          param.setTargetAtTime(val, now, 0.015);
+        }
       } catch {
         param.value = val;
       }
@@ -345,15 +384,42 @@ export class StudioAudioEngine {
     setSmooth(graph.masterGain.gain, clamp(params.volume, 0, 2));
   }
 
-  updateLiveParams(params: DspParams, bypass: boolean) {
+  updateLiveParams(params: DspParams, bypass: boolean, immediate = false) {
     this.currentParams = params;
     this.isBypassed = bypass;
     if (this.liveGraph) {
-      this.applyParamsToGraph(this.liveGraph, params, bypass);
+      this.applyParamsToGraph(this.liveGraph, params, bypass, immediate);
     }
     const safeRate = clamp(params.speed, 0.5, 2.0);
     for (const src of this.activeSources) {
       src.setPlaybackRate?.(safeRate);
+    }
+  }
+
+  /**
+   * Immediately flushes Worklet delay/pitch ring buffers and delay/reverb feedback tails
+   * so switching effects produces zero audio bleed from the previous effect.
+   */
+  resetDspState() {
+    if (!this.liveGraph) return;
+    const g = this.liveGraph;
+    const now = g.ctx.currentTime;
+    try {
+      g.workletNode?.port.postMessage({ type: 'reset' });
+    } catch {
+      // ignore if worklet not active
+    }
+    try {
+      g.echoFeedbackGain.gain.cancelScheduledValues(now);
+      g.echoFeedbackGain.gain.setValueAtTime(0, now);
+      g.echoWetGain.gain.cancelScheduledValues(now);
+      g.echoWetGain.gain.setValueAtTime(0, now);
+      g.reverbWetGain.gain.cancelScheduledValues(now);
+      g.reverbWetGain.gain.setValueAtTime(0, now);
+      g.chorusWetGain.gain.cancelScheduledValues(now);
+      g.chorusWetGain.gain.setValueAtTime(0, now);
+    } catch {
+      // ignore
     }
   }
 
@@ -372,7 +438,10 @@ export class StudioAudioEngine {
   }
 
   stopAllPlayback() {
-    for (const src of this.activeSources) {
+    this.playbackGeneration++;
+    const sources = this.activeSources;
+    this.activeSources = [];
+    for (const src of sources) {
       try {
         src.stop();
       } catch {
@@ -384,20 +453,29 @@ export class StudioAudioEngine {
         // ignore
       }
     }
-    this.activeSources = [];
+  }
+
+  hasActiveSources(): boolean {
+    return this.activeSources.length > 0;
   }
 
   /**
    * Plays a single AudioBuffer snippet (e.g. SFX preview or filter preview) through the live DSP graph.
+   * Uses a generation token so rapid consecutive calls cancel older pending starts cleanly.
    */
   async playPreviewBuffer(
     buffer: AudioBuffer,
     offsetSec = 0,
     useDspGraph = true,
-    playbackRate = 1
-  ): Promise<void> {
-    const ctx = await this.ensureContext();
+    playbackRate = 1,
+    onEnded?: () => void
+  ): Promise<boolean> {
     this.stopAllPlayback();
+    const myGen = this.playbackGeneration;
+    const ctx = await this.ensureContext();
+    if (myGen !== this.playbackGeneration) {
+      return false;
+    }
 
     const source = ctx.createBufferSource();
     source.buffer = buffer;
@@ -409,8 +487,28 @@ export class StudioAudioEngine {
       source.connect(ctx.destination);
     }
 
-    source.start(0, clamp(offsetSec, 0, Math.max(0, buffer.duration - 0.05)));
+    const sourceId = this.nextSourceId++;
+    const cleanup = () => {
+      try {
+        source.disconnect();
+      } catch {
+        // ignore
+      }
+      const idx = this.activeSources.findIndex((s) => s.id === sourceId);
+      if (idx >= 0) {
+        this.activeSources.splice(idx, 1);
+      }
+    };
+
+    source.onended = () => {
+      cleanup();
+      if (myGen === this.playbackGeneration) {
+        onEnded?.();
+      }
+    };
+
     this.activeSources.push({
+      id: sourceId,
       stop: () => source.stop(),
       disconnect: () => source.disconnect(),
       setPlaybackRate: (rate: number) => {
@@ -421,6 +519,9 @@ export class StudioAudioEngine {
         }
       },
     });
+
+    source.start(0, clamp(offsetSec, 0, Math.max(0, buffer.duration - 0.05)));
+    return true;
   }
 
   /**
@@ -434,8 +535,10 @@ export class StudioAudioEngine {
     speed: number,
     skipVideoAudioIfHtmlVideoHandlesIt = false
   ): Promise<void> {
-    const ctx = await this.ensureContext();
     this.stopAllPlayback();
+    const myGen = this.playbackGeneration;
+    const ctx = await this.ensureContext();
+    if (myGen !== this.playbackGeneration) return;
 
     const anySolo = tracks.some((t) => t.solo);
     const now = ctx.currentTime + 0.03;
@@ -491,8 +594,21 @@ export class StudioAudioEngine {
           clipGain.connect(ctx.destination);
         }
 
+        const sourceId = this.nextSourceId++;
+        source.onended = () => {
+          try {
+            source.disconnect();
+            clipGain.disconnect();
+          } catch {
+            // ignore
+          }
+          const idx = this.activeSources.findIndex((s) => s.id === sourceId);
+          if (idx >= 0) this.activeSources.splice(idx, 1);
+        };
+
         source.start(startAt, bufferOffset, Math.max(0.01, clip.duration - startOffsetInClip));
         this.activeSources.push({
+          id: sourceId,
           stop: () => source.stop(),
           disconnect: () => {
             source.disconnect();

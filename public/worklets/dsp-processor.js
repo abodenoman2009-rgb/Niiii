@@ -30,6 +30,21 @@ class StudioDspProcessor extends AudioWorkletProcessor {
     this.noiseFloor = [0.002, 0.002];
     this.env = [0, 0];
     this.gateGain = [1, 1];
+
+    this.port.onmessage = (event) => {
+      if (event.data && event.data.type === 'reset') {
+        this.buffers[0].fill(0);
+        this.buffers[1].fill(0);
+        this.writeIndex = 0;
+        this.phaseA = 0;
+        this.phaseB = 0.5;
+        this.ringPhase = 0;
+        this.vibratoPhase = 0;
+        this.noiseFloor = [0.002, 0.002];
+        this.env = [0, 0];
+        this.gateGain = [1, 1];
+      }
+    };
   }
 
   readLinear(buf, idx) {

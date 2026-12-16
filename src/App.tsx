@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { audioEffectManager } from './audio/audioEffectManager';
 import { studioAudioEngine } from './audio/audioEngine';
 import {
   generateDemoMusicBlob,
@@ -121,6 +122,7 @@ export default function App() {
 
   // Transport State
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isPreviewPlaying, setIsPreviewPlaying] = useState(false);
   const [playheadSec, setPlayheadSec] = useState(0);
   const [isExportOpen, setIsExportOpen] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
@@ -160,10 +162,14 @@ export default function App() {
     document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
   }, [lang]);
 
-  // Load saved local projects & favorite presets on boot
+  // Load saved local projects & favorite presets on boot + subscribe to AudioEffectManager
   useEffect(() => {
     listLocalProjects().then(setLocalProjects).catch(() => {});
     listFilterPresetsLocally().then(setSavedPresets).catch(() => {});
+    const unsubscribe = audioEffectManager.subscribe((st) => {
+      setIsPreviewPlaying(st.isPreviewPlaying && st.previewKind === 'filter');
+    });
+    return unsubscribe;
   }, []);
 
   const activeFilters = useMemo(
@@ -248,7 +254,7 @@ export default function App() {
       cancelAnimationFrame(playRafRef.current);
       playRafRef.current = null;
     }
-    studioAudioEngine.stopAllPlayback();
+    audioEffectManager.stopPreview();
     if (videoPreviewRef.current) {
       videoPreviewRef.current.pause();
     }
@@ -595,44 +601,155 @@ export default function App() {
     }
   };
 
-  const handlePreviewFilter = async (filterId: string) => {
-    const filter = getFilterById(filterId);
-    if (!filter) return;
-    let nextActiveIds = activeFilterIds;
-    let nextIntensities = filterIntensities;
-    if (!activeFilterIds.includes(filterId)) {
-      nextActiveIds = [...activeFilterIds, filterId];
-      nextIntensities = { ...filterIntensities, [filterId]: 1 };
-      setActiveFilterIds(nextActiveIds);
-      setFilterIntensities(nextIntensities);
-    }
+  const loadPreviewAudio = useCallback(
+    async (playbackRate: number) => {
+      let targetAsset = primaryWaveformAsset;
+      if (!targetAsset) {
+        const blob = await generateDemoVoiceSampleBlob();
+        targetAsset = await importMediaBlob(blob, 'Voice_Preview_Sample.wav', 'audio');
+        addAssetToTimeline(targetAsset, 'track-video-audio');
+      }
+      const buffer = await studioAudioEngine.decodeBlob(targetAsset.id, targetAsset.blob);
+      return { buffer, playbackRate };
+    },
+    [primaryWaveformAsset, addAssetToTimeline]
+  );
+
+  const handleSelectExclusiveFilter = useCallback(
+    async (filterId: string) => {
+      const filter = getFilterById(filterId);
+      if (!filter) return;
+
+      const cleanManual: DspParams = { ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } };
+      setActiveFilterIds([filterId]);
+      setFilterIntensities({ [filterId]: 1 });
+      setManualParams(cleanManual);
+      setParamOverrides({});
+      setBypassDsp(false);
+
+      // If timeline playback is running, flush DSP tails and apply ONLY the new filter live
+      if (isPlaying) {
+        studioAudioEngine.resetDspState();
+        const nextParams = audioEffectManager.computeParamsForExclusiveEffect(
+          filterId,
+          1,
+          cleanManual,
+          {}
+        );
+        studioAudioEngine.updateLiveParams(nextParams, false, true);
+        audioEffectManager.syncExternalEffect(filterId);
+        return;
+      }
+
+      // Otherwise let AudioEffectManager switch exclusively and restart preview if preview was active
+      const previewParams = audioEffectManager.computeParamsForExclusiveEffect(
+        filterId,
+        1,
+        cleanManual,
+        {}
+      );
+      await audioEffectManager.selectExclusiveEffect(filterId, {
+        strength: 1,
+        manual: cleanManual,
+        overrides: {},
+        bypass: false,
+        autoPlayIfPreviewing: true,
+        previewLoader: () => loadPreviewAudio(previewParams.speed),
+      });
+    },
+    [isPlaying, loadPreviewAudio]
+  );
+
+  const handlePreviewFilter = useCallback(
+    async (filterId: string) => {
+      const filter = getFilterById(filterId);
+      if (!filter) return;
+
+      if (isPlaying) {
+        if (playRafRef.current !== null) {
+          cancelAnimationFrame(playRafRef.current);
+          playRafRef.current = null;
+        }
+        if (videoPreviewRef.current) videoPreviewRef.current.pause();
+        setIsPlaying(false);
+      }
+
+      const isSameActive = activeFilterIds[0] === filterId;
+      const nextManual = isSameActive
+        ? manualParams
+        : { ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } };
+      const nextOverrides = isSameActive ? paramOverrides : {};
+      const nextStrength = isSameActive ? (filterIntensities[filterId] ?? 1) : 1;
+
+      if (!isSameActive) {
+        setActiveFilterIds([filterId]);
+        setFilterIntensities({ [filterId]: 1 });
+        setManualParams(nextManual);
+        setParamOverrides({});
+      }
+      setBypassDsp(false);
+
+      const previewParams = audioEffectManager.computeParamsForExclusiveEffect(
+        filterId,
+        nextStrength,
+        nextManual,
+        nextOverrides
+      );
+
+      await audioEffectManager.selectExclusiveEffect(filterId, {
+        strength: nextStrength,
+        manual: nextManual,
+        overrides: nextOverrides,
+        bypass: false,
+        forcePreview: true,
+        previewLoader: () => loadPreviewAudio(previewParams.speed),
+      });
+    },
+    [isPlaying, activeFilterIds, manualParams, paramOverrides, filterIntensities, loadPreviewAudio]
+  );
+
+  const handleStopPreview = useCallback(() => {
+    audioEffectManager.stopPreview();
+  }, []);
+
+  const handleResetToOriginal = useCallback(async () => {
+    setActiveFilterIds([]);
+    setFilterIntensities({});
+    setManualParams({ ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } });
+    setParamOverrides({});
     setBypassDsp(false);
 
-    const nextFilters = nextActiveIds
-      .map((id) => getFilterById(id))
-      .filter((f): f is FilterDefinition => !!f);
-    const nextEffective = computeEffectiveDspParams(
-      nextFilters,
-      nextIntensities,
-      manualParams,
-      paramOverrides
-    );
-
-    let targetAsset = primaryWaveformAsset;
-    if (!targetAsset) {
-      const blob = await generateDemoVoiceSampleBlob();
-      targetAsset = await importMediaBlob(blob, 'Voice_Preview_Sample.wav', 'audio');
-      addAssetToTimeline(targetAsset, 'track-video-audio');
+    if (isPlaying) {
+      studioAudioEngine.resetDspState();
+      studioAudioEngine.updateLiveParams(
+        { ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } },
+        false,
+        true
+      );
+      audioEffectManager.syncExternalEffect(null);
+      return;
     }
-    const buf = await studioAudioEngine.decodeBlob(targetAsset.id, targetAsset.blob);
-    studioAudioEngine.updateLiveParams(nextEffective, false);
-    await studioAudioEngine.playPreviewBuffer(buf, 0, true, nextEffective.speed);
-  };
+
+    await audioEffectManager.resetToOriginal({
+      keepPreviewPlayingDry: true,
+      previewLoader: () => loadPreviewAudio(1),
+    });
+  }, [isPlaying, loadPreviewAudio]);
 
   const handlePreviewSfx = async (sfx: SfxDefinition) => {
-    const blob = await synthesizeSfxBlob(sfx);
-    const buf = await studioAudioEngine.decodeBlob(sfx.id, blob);
-    await studioAudioEngine.playPreviewBuffer(buf, 0, false, 1);
+    if (isPlaying) {
+      if (playRafRef.current !== null) {
+        cancelAnimationFrame(playRafRef.current);
+        playRafRef.current = null;
+      }
+      if (videoPreviewRef.current) videoPreviewRef.current.pause();
+      setIsPlaying(false);
+    }
+    await audioEffectManager.startSfxPreview(async () => {
+      const blob = await synthesizeSfxBlob(sfx);
+      const buffer = await studioAudioEngine.decodeBlob(sfx.id, blob);
+      return { buffer, playbackRate: 1 };
+    });
   };
 
   const handleAddSfxToTimeline = async (sfx: SfxDefinition) => {
@@ -717,10 +834,14 @@ export default function App() {
     setAssets(loadedAssets);
     setTracks(project.tracks);
     setClips(project.clips);
-    setActiveFilterIds(project.activeFilterIds);
-    setFilterIntensities(project.filterIntensities);
+    const singleFilterId = project.activeFilterIds[0] ?? null;
+    setActiveFilterIds(singleFilterId ? [singleFilterId] : []);
+    setFilterIntensities(
+      singleFilterId ? { [singleFilterId]: project.filterIntensities[singleFilterId] ?? 1 } : {}
+    );
     setManualParams(project.manualParams);
     setParamOverrides(project.paramOverrides ?? {});
+    audioEffectManager.syncExternalEffect(singleFilterId);
     setSelectedClipId(project.clips[0]?.id ?? null);
     setPlayheadSec(0);
     setActiveTab('voice-filters');
@@ -748,6 +869,7 @@ export default function App() {
     setManualParams({ ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } });
     setParamOverrides({});
     setBypassDsp(false);
+    audioEffectManager.syncExternalEffect(null);
     setSelectedClipId(null);
     setPlayheadSec(0);
     showToast(lang === 'ar' ? 'تمت تهيئة مشروع جديد' : 'Started a fresh project');
@@ -1169,23 +1291,9 @@ export default function App() {
                 filterIntensities={filterIntensities}
                 effectiveParams={effectiveParams}
                 bypassDsp={bypassDsp}
+                isPreviewPlaying={isPreviewPlaying}
                 savedPresets={savedPresets}
-                onToggleFilter={(id) => {
-                  const flt = getFilterById(id);
-                  setActiveFilterIds((prev) =>
-                    prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
-                  );
-                  setFilterIntensities((prev) => (prev[id] ? prev : { ...prev, [id]: 1 }));
-                  if (flt) {
-                    setParamOverrides((prev) => {
-                      const next = { ...prev };
-                      for (const key of Object.keys(flt.params)) {
-                        delete next[key as keyof typeof next];
-                      }
-                      return next;
-                    });
-                  }
-                }}
+                onToggleFilter={handleSelectExclusiveFilter}
                 onChangeIntensity={(id, val) =>
                   setFilterIntensities((prev) => ({ ...prev, [id]: val }))
                 }
@@ -1193,18 +1301,14 @@ export default function App() {
                   setParamOverrides((prev) => ({ ...prev, [key]: val }))
                 }
                 onPreviewFilter={handlePreviewFilter}
+                onStopPreview={handleStopPreview}
                 onToggleBypass={() => setBypassDsp((b) => !b)}
-                onClearAllFilters={() => {
-                  setActiveFilterIds([]);
-                  setFilterIntensities({});
-                  setParamOverrides({});
-                  setBypassDsp(false);
-                }}
+                onClearAllFilters={handleResetToOriginal}
                 onSavePreset={async (name) => {
                   const preset: CustomFilterPreset = {
                     id: `preset-${Date.now().toString(36)}`,
                     name,
-                    activeFilterIds: [...activeFilterIds],
+                    activeFilterIds: activeFilterIds.slice(0, 1),
                     params: { ...effectiveParams, eq: { ...effectiveParams.eq } },
                     createdAt: Date.now(),
                   };
@@ -1213,11 +1317,14 @@ export default function App() {
                   showToast(lang === 'ar' ? `تم حفظ المفضلة: ${name}` : `Saved preset: ${name}`);
                 }}
                 onApplyPreset={(preset) => {
-                  setActiveFilterIds(preset.activeFilterIds);
-                  setFilterIntensities({});
+                  audioEffectManager.stopPreview();
+                  const singleId = preset.activeFilterIds[0] ?? null;
+                  setActiveFilterIds(singleId ? [singleId] : []);
+                  setFilterIntensities(singleId ? { [singleId]: 1 } : {});
                   setManualParams({ ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } });
                   setParamOverrides(preset.params);
                   setBypassDsp(false);
+                  audioEffectManager.syncExternalEffect(singleId);
                   showToast(lang === 'ar' ? `تم تطبيق: ${preset.name}` : `Applied: ${preset.name}`);
                 }}
                 onDeletePreset={async (id) => {
@@ -1245,13 +1352,7 @@ export default function App() {
                   }))
                 }
                 onToggleBypass={() => setBypassDsp((b) => !b)}
-                onResetAll={() => {
-                  setActiveFilterIds([]);
-                  setFilterIntensities({});
-                  setManualParams({ ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } });
-                  setParamOverrides({});
-                  setBypassDsp(false);
-                }}
+                onResetAll={handleResetToOriginal}
               />
             )}
 
@@ -1357,16 +1458,22 @@ export default function App() {
                 }}
                 onSyncCurrentToCloud={handleSyncToCloud}
                 onApplyCloudSettings={(cp) => {
+                  audioEffectManager.stopPreview();
                   const s = cp.settingsJson as {
                     activeFilterIds?: string[];
                     filterIntensities?: Record<string, number>;
                     manualParams?: DspParams;
                     paramOverrides?: Partial<Omit<DspParams, 'eq'>> & { eq?: Partial<EqBands> };
                   };
-                  if (s.activeFilterIds) setActiveFilterIds(s.activeFilterIds);
-                  if (s.filterIntensities) setFilterIntensities(s.filterIntensities);
+                  const singleId = s.activeFilterIds?.[0] ?? null;
+                  setActiveFilterIds(singleId ? [singleId] : []);
+                  setFilterIntensities(
+                    singleId ? { [singleId]: s.filterIntensities?.[singleId] ?? 1 } : {}
+                  );
                   if (s.manualParams) setManualParams(s.manualParams);
                   setParamOverrides(s.paramOverrides ?? {});
+                  setBypassDsp(false);
+                  audioEffectManager.syncExternalEffect(singleId);
                   setProjectName(cp.name);
                   setActiveTab('voice-filters');
                   showToast(

@@ -2,6 +2,7 @@ import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import http from 'http';
 import jwt from 'jsonwebtoken';
 import path from 'path';
 import { getDbMode, initDatabase, store } from './server/db';
@@ -43,6 +44,7 @@ function authMiddleware(req: AuthenticatedRequest, res: Response, next: NextFunc
 async function startServer() {
   const dbMode = await initDatabase();
   const app = express();
+  const httpServer = http.createServer(app);
 
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
@@ -227,7 +229,11 @@ async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+        hmr: process.env.DISABLE_HMR !== 'true',
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -239,7 +245,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Audio Studio Pro server listening on http://0.0.0.0:${PORT} (DB: ${dbMode})`);
   });
 }

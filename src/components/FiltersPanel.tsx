@@ -28,6 +28,7 @@ import {
   Sparkle,
   Sparkles,
   Speaker,
+  Square,
   Sun,
   Trash2,
   User,
@@ -94,11 +95,13 @@ interface FiltersPanelProps {
   filterIntensities: Record<string, number>;
   effectiveParams: DspParams;
   bypassDsp: boolean;
+  isPreviewPlaying?: boolean;
   savedPresets: CustomFilterPreset[];
   onToggleFilter: (filterId: string) => void;
   onChangeIntensity: (filterId: string, value: number) => void;
   onChangeManualParam: (key: keyof Omit<DspParams, 'eq' | 'limiterEnabled'>, value: number) => void;
   onPreviewFilter: (filterId: string) => void;
+  onStopPreview?: () => void;
   onToggleBypass: () => void;
   onClearAllFilters: () => void;
   onSavePreset: (name: string) => void;
@@ -142,11 +145,13 @@ export function FiltersPanel({
   filterIntensities,
   effectiveParams,
   bypassDsp,
+  isPreviewPlaying = false,
   savedPresets,
   onToggleFilter,
   onChangeIntensity,
   onChangeManualParam,
   onPreviewFilter,
+  onStopPreview,
   onToggleBypass,
   onClearAllFilters,
   onSavePreset,
@@ -171,6 +176,13 @@ export function FiltersPanel({
     setCategory(presetCategory);
   }, [presetCategory]);
 
+  // Strictly single exclusive active filter ID
+  const activeFilterId = activeFilterIds[0] ?? null;
+
+  useEffect(() => {
+    setFocusedFilterId(activeFilterId);
+  }, [activeFilterId]);
+
   const filteredList = useMemo(() => {
     if (category === 'favorites') return [];
     const q = search.trim().toLowerCase();
@@ -186,11 +198,11 @@ export function FiltersPanel({
   }, [category, search]);
 
   const focusedFilter: FilterDefinition | undefined =
-    FILTERS_CATALOG.find((f) => f.id === focusedFilterId && activeFilterIds.includes(f.id)) ??
-    FILTERS_CATALOG.find((f) => activeFilterIds.includes(f.id));
+    FILTERS_CATALOG.find((f) => f.id === activeFilterId) ??
+    FILTERS_CATALOG.find((f) => f.id === focusedFilterId && f.id === activeFilterId);
 
   const handleTileClick = (filter: FilterDefinition) => {
-    const alreadyActive = activeFilterIds.includes(filter.id);
+    const alreadyActive = activeFilterId === filter.id && !bypassDsp;
     if (!alreadyActive) {
       onToggleFilter(filter.id);
       setFocusedFilterId(filter.id);
@@ -204,7 +216,7 @@ export function FiltersPanel({
     }
   };
 
-  const isOriginalHighlighted = activeFilterIds.length === 0 || bypassDsp;
+  const isOriginalHighlighted = !activeFilterId || bypassDsp;
 
   return (
     <div className="space-y-3">
@@ -326,75 +338,88 @@ export function FiltersPanel({
         </div>
       )}
 
-      {/* Compact Active Filters Strip with 1-tap Preview & Sliders Toggle */}
-      {activeFilterIds.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-[#22242A] px-2.5 py-1.5 border border-white/5">
-          {activeFilterIds.map((id) => {
-            const flt = FILTERS_CATALOG.find((f) => f.id === id);
-            if (!flt) return null;
-            const isFocused = focusedFilter?.id === id && drawerOpen;
-            return (
-              <div
-                key={id}
-                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${
-                  isFocused
-                    ? 'bg-[#1AE1EE] text-[#05080D]'
-                    : 'bg-[#282A30] text-slate-100 border border-white/10'
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFocusedFilterId(id);
-                    setDrawerOpen((open) => (focusedFilter?.id === id ? !open : true));
-                  }}
-                  className="hover:underline"
-                >
-                  {lang === 'ar' ? flt.nameAr : flt.nameEn}
-                </button>
-                <button
-                  type="button"
-                  aria-label={`Remove ${flt.nameEn}`}
-                  onClick={() => onToggleFilter(id)}
-                  className="opacity-75 hover:opacity-100"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </div>
-            );
-          })}
+      {/* Compact Exclusive Active Filter Strip with 1-tap Play/Stop Preview & Sliders Toggle */}
+      {focusedFilter && (
+        <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-[#22242A] px-2.5 py-1.5 border border-[#1AE1EE]/30">
+          <div
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${
+              drawerOpen
+                ? 'bg-[#1AE1EE] text-[#05080D]'
+                : 'bg-[#282A30] text-slate-100 border border-[#1AE1EE]/50'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setFocusedFilterId(focusedFilter.id);
+                setDrawerOpen((open) => !open);
+              }}
+              className="hover:underline"
+            >
+              {lang === 'ar' ? focusedFilter.nameAr : focusedFilter.nameEn}
+            </button>
+            <button
+              type="button"
+              aria-label={`Remove ${focusedFilter.nameEn}`}
+              onClick={() => {
+                onClearAllFilters();
+                setDrawerOpen(false);
+              }}
+              className="opacity-75 hover:opacity-100"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
 
-          {focusedFilter && (
-            <div className="ms-auto flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => onPreviewFilter(focusedFilter.id)}
-                className="inline-flex items-center gap-1 rounded-lg bg-[#1AE1EE] px-2.5 py-1 text-[11px] font-bold text-[#05080D] hover:bg-[#3CEBF6]"
-              >
-                <Play className="w-3 h-3 fill-current" />
-                <span>{copy.preview}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setDrawerOpen((o) => !o)}
-                className="inline-flex items-center gap-1 rounded-lg bg-[#282A30] px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-[#32353E]"
-              >
-                <SlidersHorizontal className="w-3 h-3" />
-                <span>{lang === 'ar' ? 'ضبط' : 'Tune'}</span>
-              </button>
-              <button
-                type="button"
-                aria-label={lang === 'ar' ? 'إلغاء الكل' : 'Reset'}
-                onClick={() => {
-                  onClearAllFilters();
-                  setDrawerOpen(false);
-                }}
-                className="rounded-lg p-1 text-slate-400 hover:text-white"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
+          <div className="ms-auto flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                if (isPreviewPlaying && onStopPreview) {
+                  onStopPreview();
+                } else {
+                  onPreviewFilter(focusedFilter.id);
+                }
+              }}
+              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                isPreviewPlaying
+                  ? 'bg-amber-400 text-[#05080D] hover:bg-amber-300'
+                  : 'bg-[#1AE1EE] text-[#05080D] hover:bg-[#3CEBF6]'
+              }`}
+            >
+              {isPreviewPlaying ? (
+                <>
+                  <Square className="w-3 h-3 fill-current" />
+                  <span>{copy.stop}</span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-3 h-3 fill-current" />
+                  <span>{copy.preview}</span>
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setDrawerOpen((o) => !o)}
+              className="inline-flex items-center gap-1 rounded-lg bg-[#282A30] px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-[#32353E]"
+            >
+              <SlidersHorizontal className="w-3 h-3" />
+              <span>{lang === 'ar' ? 'ضبط' : 'Tune'}</span>
+            </button>
+            <button
+              type="button"
+              aria-label={copy.resetAll}
+              title={copy.resetAll}
+              onClick={() => {
+                onClearAllFilters();
+                setDrawerOpen(false);
+              }}
+              className="rounded-lg p-1 text-slate-400 hover:text-white"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -419,22 +444,41 @@ export function FiltersPanel({
             <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
-                onClick={() => onPreviewFilter(focusedFilter.id)}
-                className="inline-flex items-center gap-1 rounded-lg bg-[#1AE1EE] px-2.5 py-1.5 text-[11px] font-bold text-[#05080D] hover:bg-[#3CEBF6]"
+                onClick={() => {
+                  if (isPreviewPlaying && onStopPreview) {
+                    onStopPreview();
+                  } else {
+                    onPreviewFilter(focusedFilter.id);
+                  }
+                }}
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-bold transition-colors ${
+                  isPreviewPlaying
+                    ? 'bg-amber-400 text-[#05080D] hover:bg-amber-300'
+                    : 'bg-[#1AE1EE] text-[#05080D] hover:bg-[#3CEBF6]'
+                }`}
               >
-                <Play className="w-3 h-3 fill-current" />
-                <span>{copy.preview}</span>
+                {isPreviewPlaying ? (
+                  <>
+                    <Square className="w-3 h-3 fill-current" />
+                    <span>{copy.stop}</span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="w-3 h-3 fill-current" />
+                    <span>{copy.preview}</span>
+                  </>
+                )}
               </button>
               <button
                 type="button"
                 onClick={() => {
-                  onToggleFilter(focusedFilter.id);
+                  onClearAllFilters();
                   setDrawerOpen(false);
                 }}
                 className="inline-flex items-center gap-1 rounded-lg bg-[#282A30] border border-white/10 px-2.5 py-1.5 text-[11px] font-medium text-red-300 hover:bg-red-950/50"
               >
                 <X className="w-3 h-3" />
-                <span>{lang === 'ar' ? 'إزالة' : 'Remove'}</span>
+                <span>{lang === 'ar' ? 'إلغاء' : 'Clear'}</span>
               </button>
               <button
                 type="button"
@@ -588,7 +632,9 @@ export function FiltersPanel({
             }}
             aria-pressed={isOriginalHighlighted}
             className={`aspect-square rounded-xl bg-[#282A30] hover:bg-[#32353E] flex flex-col items-center justify-center p-2 transition-all ${
-              isOriginalHighlighted ? 'border-2 border-white shadow-md' : 'border border-white/5'
+              isOriginalHighlighted
+                ? 'border-2 border-[#1AE1EE] shadow-[0_0_14px_rgba(26,225,238,0.45)]'
+                : 'border border-white/5'
             }`}
           >
             <span className="text-xs sm:text-[13px] font-semibold text-white">
@@ -596,9 +642,9 @@ export function FiltersPanel({
             </span>
           </button>
 
-          {/* 32 Real DSP Filter Tiles */}
+          {/* 32 Real DSP Filter Tiles (Strictly Exclusive Single Selection) */}
           {filteredList.map((filter) => {
-            const isActive = activeFilterIds.includes(filter.id) && !bypassDsp;
+            const isActive = activeFilterId === filter.id && !bypassDsp;
             const IconComp = ICON_MAP[filter.iconName] ?? Sliders;
 
             return (
@@ -609,7 +655,9 @@ export function FiltersPanel({
                 title={`${filter.nameAr} — ${filter.nameEn}`}
                 onClick={() => handleTileClick(filter)}
                 className={`group relative aspect-square rounded-xl bg-[#282A30] hover:bg-[#32353E] flex flex-col items-center justify-center p-2 transition-all overflow-hidden ${
-                  isActive ? 'border-2 border-white shadow-md' : 'border border-white/5'
+                  isActive
+                    ? 'border-2 border-[#1AE1EE] shadow-[0_0_14px_rgba(26,225,238,0.45)]'
+                    : 'border border-white/5'
                 }`}
               >
                 <div
@@ -617,16 +665,16 @@ export function FiltersPanel({
                     isActive ? 'opacity-25' : 'opacity-100'
                   }`}
                 >
-                  <IconComp className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <IconComp className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-[#1AE1EE]' : 'text-slate-400'}`} />
                   <span className="text-[11px] sm:text-xs font-medium text-slate-100 leading-tight text-center line-clamp-2">
                     {lang === 'ar' ? filter.nameAr : filter.nameEn}
                   </span>
                 </div>
 
-                {/* Centered white SlidersHorizontal icon overlay matching screenshot */}
+                {/* Centered cyan SlidersHorizontal icon overlay on the single active tile */}
                 {isActive && (
                   <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                    <SlidersHorizontal className="w-6 h-6 text-white drop-shadow" />
+                    <SlidersHorizontal className="w-6 h-6 text-[#1AE1EE] drop-shadow" />
                   </div>
                 )}
               </button>
