@@ -1,4 +1,4 @@
-import type { DspParams, EqBands, FilterDefinition } from '../types/studio';
+import type { ActiveEffectEntry, DspParams, EqBands, FilterDefinition } from '../types/studio';
 
 export const DEFAULT_EQ: EqBands = {
   hz60: 0,
@@ -11,6 +11,7 @@ export const DEFAULT_EQ: EqBands = {
 export const DEFAULT_DSP_PARAMS: DspParams = {
   volume: 1,
   bass: 0,
+  mid: 0,
   treble: 0,
   pitch: 0,
   speed: 1,
@@ -25,11 +26,22 @@ export const DEFAULT_DSP_PARAMS: DspParams = {
   limiterEnabled: false,
   chorusMix: 0,
   chorusRate: 1.4,
+  flangerMix: 0,
+  flangerRate: 0.45,
+  phaserMix: 0,
+  phaserRate: 0.7,
   distortion: 0,
   ringModFreq: 0,
   ringModMix: 0,
   vibratoRate: 0,
   vibratoDepth: 0,
+  tremoloRate: 0,
+  tremoloDepth: 0,
+  stereoWidth: 1,
+  exciter: 0,
+  deEsser: 0,
+  gateThreshold: 0,
+  autoLeveling: 0,
   highpassHz: 20,
   lowpassHz: 20000,
   eq: { ...DEFAULT_EQ },
@@ -55,7 +67,8 @@ export function computeEffectiveDspParams(
   activeFilters: FilterDefinition[],
   intensities: Record<string, number>,
   manual: DspParams,
-  overrides?: Partial<Omit<DspParams, 'eq'>> & { eq?: Partial<EqBands> }
+  overrides?: Partial<Omit<DspParams, 'eq'>> & { eq?: Partial<EqBands> },
+  disabledIds?: Set<string>
 ): DspParams {
   const result: DspParams = {
     ...DEFAULT_DSP_PARAMS,
@@ -64,16 +77,22 @@ export function computeEffectiveDspParams(
   };
 
   for (const filter of activeFilters) {
-    const scale = clamp(intensities[filter.id] ?? 1, 0.1, 1.5);
+    if (disabledIds?.has(filter.id)) continue;
+    const rawScale = intensities[filter.id] ?? 1;
+    if (rawScale <= 0) continue;
+    const scale = clamp(rawScale, 0, 1.5);
     const p = filter.params;
 
+    if (p.volume !== undefined) result.volume = clamp(result.volume + (p.volume - 1) * scale, 0.05, 2);
     if (p.pitch !== undefined) result.pitch = clamp(result.pitch + p.pitch * scale, -12, 12);
+    if (p.speed !== undefined) result.speed = clamp(1 + (p.speed - 1) * scale, 0.5, 2.0);
     if (p.bass !== undefined) result.bass = clamp(result.bass + p.bass * scale, -12, 12);
+    if (p.mid !== undefined) result.mid = clamp(result.mid + p.mid * scale, -12, 12);
     if (p.treble !== undefined) result.treble = clamp(result.treble + p.treble * scale, -12, 12);
     if (p.voiceClarity !== undefined) result.voiceClarity = clamp(result.voiceClarity + p.voiceClarity * scale, 0, 12);
     if (p.echoMix !== undefined) result.echoMix = clamp(Math.max(result.echoMix, p.echoMix * scale), 0, 1);
-    if (p.echoDelay !== undefined) result.echoDelay = clamp(p.echoDelay, 0.05, 0.85);
-    if (p.echoFeedback !== undefined) result.echoFeedback = clamp(p.echoFeedback * scale, 0, 0.78);
+    if (p.echoDelay !== undefined) result.echoDelay = clamp(p.echoDelay, 0.04, 0.95);
+    if (p.echoFeedback !== undefined) result.echoFeedback = clamp(Math.max(result.echoFeedback, p.echoFeedback * Math.min(1.2, scale)), 0, 0.78);
     if (p.reverbMix !== undefined) result.reverbMix = clamp(Math.max(result.reverbMix, p.reverbMix * scale), 0, 1);
     if (p.reverbDecay !== undefined) result.reverbDecay = clamp(p.reverbDecay, 0.3, 3.8);
     if (p.noiseReduction !== undefined) result.noiseReduction = clamp(Math.max(result.noiseReduction, p.noiseReduction * scale), 0, 1);
@@ -81,13 +100,24 @@ export function computeEffectiveDspParams(
     if (p.limiterEnabled) result.limiterEnabled = true;
     if (p.chorusMix !== undefined) result.chorusMix = clamp(Math.max(result.chorusMix, p.chorusMix * scale), 0, 1);
     if (p.chorusRate !== undefined) result.chorusRate = clamp(p.chorusRate, 0.2, 6);
+    if (p.flangerMix !== undefined) result.flangerMix = clamp(Math.max(result.flangerMix, p.flangerMix * scale), 0, 1);
+    if (p.flangerRate !== undefined) result.flangerRate = clamp(p.flangerRate, 0.1, 4);
+    if (p.phaserMix !== undefined) result.phaserMix = clamp(Math.max(result.phaserMix, p.phaserMix * scale), 0, 1);
+    if (p.phaserRate !== undefined) result.phaserRate = clamp(p.phaserRate, 0.1, 5);
     if (p.distortion !== undefined) result.distortion = clamp(Math.max(result.distortion, p.distortion * scale), 0, 1);
     if (p.ringModFreq !== undefined && p.ringModFreq > 0) result.ringModFreq = p.ringModFreq;
     if (p.ringModMix !== undefined) result.ringModMix = clamp(Math.max(result.ringModMix, p.ringModMix * scale), 0, 1);
     if (p.vibratoRate !== undefined && p.vibratoRate > 0) result.vibratoRate = p.vibratoRate;
     if (p.vibratoDepth !== undefined) result.vibratoDepth = clamp(Math.max(result.vibratoDepth, p.vibratoDepth * scale), 0, 1);
-    if (p.highpassHz !== undefined) result.highpassHz = Math.max(result.highpassHz, p.highpassHz);
-    if (p.lowpassHz !== undefined) result.lowpassHz = Math.min(result.lowpassHz, p.lowpassHz);
+    if (p.tremoloRate !== undefined && p.tremoloRate > 0) result.tremoloRate = p.tremoloRate;
+    if (p.tremoloDepth !== undefined) result.tremoloDepth = clamp(Math.max(result.tremoloDepth, p.tremoloDepth * scale), 0, 1);
+    if (p.stereoWidth !== undefined) result.stereoWidth = clamp(1 + (p.stereoWidth - 1) * scale, 0, 2);
+    if (p.exciter !== undefined) result.exciter = clamp(Math.max(result.exciter, p.exciter * scale), 0, 1);
+    if (p.deEsser !== undefined) result.deEsser = clamp(Math.max(result.deEsser, p.deEsser * scale), 0, 1);
+    if (p.gateThreshold !== undefined) result.gateThreshold = clamp(Math.max(result.gateThreshold, p.gateThreshold * scale), 0, 1);
+    if (p.autoLeveling !== undefined) result.autoLeveling = clamp(Math.max(result.autoLeveling, p.autoLeveling * scale), 0, 1);
+    if (p.highpassHz !== undefined) result.highpassHz = Math.max(result.highpassHz, 20 + (p.highpassHz - 20) * Math.min(1, scale));
+    if (p.lowpassHz !== undefined) result.lowpassHz = Math.min(result.lowpassHz, 20000 - (20000 - p.lowpassHz) * Math.min(1, scale));
 
     if (p.eq) {
       result.eq.hz60 = clamp(result.eq.hz60 + (p.eq.hz60 ?? 0) * scale, -12, 12);
@@ -109,6 +139,27 @@ export function computeEffectiveDspParams(
   return result;
 }
 
+export function computeEffectiveParamsFromEntries(
+  entries: ActiveEffectEntry[],
+  resolveFilter: (id: string) => FilterDefinition | undefined,
+  manual: DspParams,
+  overrides?: Partial<Omit<DspParams, 'eq'>> & { eq?: Partial<EqBands> }
+): DspParams {
+  const filters: FilterDefinition[] = [];
+  const intensities: Record<string, number> = {};
+  const disabled = new Set<string>();
+
+  for (const entry of entries) {
+    const f = resolveFilter(entry.id);
+    if (!f) continue;
+    filters.push(f);
+    intensities[entry.id] = entry.strength;
+    if (!entry.enabled) disabled.add(entry.id);
+  }
+
+  return computeEffectiveDspParams(filters, intensities, manual, overrides, disabled);
+}
+
 /**
  * Generates a deterministic stereo room/hall impulse response buffer samples
  * without external network requests.
@@ -125,7 +176,6 @@ export function generateImpulseResponseSamples(
 
   let prevL = 0;
   let prevR = 0;
-  // Deterministic LCG PRNG for reproducible offline/online acoustics
   let seed = 133742;
   const nextRand = () => {
     seed = (seed * 1664525 + 1013904223) >>> 0;
@@ -137,14 +187,12 @@ export function generateImpulseResponseSamples(
     const envelope = Math.pow(1 - t, clamp(decayPower, 1.2, 5));
     const rawL = nextRand() * envelope;
     const rawR = nextRand() * envelope;
-    // Simple 1-pole damping for natural high-frequency absorption
     prevL = prevL + lowpassFactor * (rawL - prevL);
     prevR = prevR + lowpassFactor * (rawR - prevR);
     left[i] = prevL;
     right[i] = prevR;
   }
 
-  // Early reflections spike
   const er1 = Math.min(length - 1, Math.floor(sampleRate * 0.014));
   const er2 = Math.min(length - 1, Math.floor(sampleRate * 0.029));
   left[er1] += 0.45;

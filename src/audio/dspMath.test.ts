@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   computeEffectiveDspParams,
+  computeEffectiveParamsFromEntries,
   computeWaveformPeaks,
   createDistortionCurve,
   DEFAULT_DSP_PARAMS,
@@ -10,13 +11,17 @@ import {
   generateImpulseResponseSamples,
   semitonesToRate,
 } from './dspMath';
-import { FILTERS_CATALOG, getFilterById } from './filtersCatalog';
+import { FILTERS_CATALOG, STUDIO_PRESETS, getFilterById } from './filtersCatalog';
+import type { ActiveEffectEntry } from '../types/studio';
 
-test('filters catalog includes all 32 human, studio, and effect filters', () => {
-  assert.equal(FILTERS_CATALOG.length, 32);
-  assert.equal(FILTERS_CATALOG.filter((f) => f.category === 'human').length, 10);
+test('filters catalog includes all 69 pro studio filters across 5 categories plus 10 studio presets', () => {
+  assert.equal(FILTERS_CATALOG.length, 69);
+  assert.equal(FILTERS_CATALOG.filter((f) => f.category === 'enhancement').length, 10);
+  assert.equal(FILTERS_CATALOG.filter((f) => f.category === 'voice-change').length, 18);
   assert.equal(FILTERS_CATALOG.filter((f) => f.category === 'studio').length, 10);
-  assert.equal(FILTERS_CATALOG.filter((f) => f.category === 'effects').length, 12);
+  assert.equal(FILTERS_CATALOG.filter((f) => f.category === 'tone').length, 8);
+  assert.equal(FILTERS_CATALOG.filter((f) => f.category === 'effects').length, 23);
+  assert.equal(STUDIO_PRESETS.length, 10);
 });
 
 test('computeEffectiveDspParams blends multiple active filters with manual sliders', () => {
@@ -32,6 +37,19 @@ test('computeEffectiveDspParams blends multiple active filters with manual slide
   assert.equal(effective.volume, 1.2);
   assert.ok(effective.echoMix > 0.2);
   assert.ok(effective.bass > 5);
+});
+
+test('computeEffectiveParamsFromEntries respects enabled toggle and new DSP nodes', () => {
+  const entries: ActiveEffectEntry[] = [
+    { id: 'flanger', enabled: true, strength: 1, exclusiveGroup: 'fx-flanger' },
+    { id: 'phaser', enabled: false, strength: 1, exclusiveGroup: 'fx-phaser' },
+    { id: 'stereo-width', enabled: true, strength: 1, exclusiveGroup: 'fx-width' },
+  ];
+
+  const effective = computeEffectiveParamsFromEntries(entries, getFilterById, DEFAULT_DSP_PARAMS);
+  assert.ok(effective.flangerMix > 0.5);
+  assert.equal(effective.phaserMix, 0); // disabled entry skipped
+  assert.ok(effective.stereoWidth > 1.5);
 });
 
 test('generateImpulseResponseSamples produces deterministic stereo IR buffers', () => {

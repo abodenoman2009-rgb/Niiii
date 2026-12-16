@@ -3,11 +3,13 @@ import {
   ChevronDown,
   FileAudio,
   Film,
+  Moon,
   Pause,
   Play,
   Save,
   Search,
   Sparkles,
+  Sun,
   Upload,
   Wand2,
   X,
@@ -21,7 +23,7 @@ import {
   generateDemoVoiceSampleBlob,
 } from './audio/demoGenerator';
 import {
-  computeEffectiveDspParams,
+  computeEffectiveParamsFromEntries,
   DEFAULT_DSP_PARAMS,
   DEFAULT_EQ,
   formatTimecode,
@@ -63,15 +65,18 @@ import {
   trimClip,
 } from './timeline/timelineLogic';
 import type {
+  ActiveEffectEntry,
   AuthUser,
   CustomFilterPreset,
   DspParams,
+  EffectManagementMode,
   EqBands,
-  FilterDefinition,
   Language,
   MediaAsset,
   ProjectRecord,
   SfxDefinition,
+  StudioPreset,
+  ThemeMode,
   TimelineClip,
   TimelineTrack,
   VideoResolution,
@@ -94,6 +99,14 @@ const RESOLUTION_OPTIONS: Array<{ value: VideoResolution; label: string }> = [
 
 export default function App() {
   const [lang, setLang] = useState<Language>('ar');
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    try {
+      const saved = localStorage.getItem('asp-theme');
+      return saved === 'light' ? 'light' : 'dark';
+    } catch {
+      return 'dark';
+    }
+  });
   const [activeTab, setActiveTab] = useState<SheetTab>('voice-filters');
   const [selectedResolution, setSelectedResolution] = useState<VideoResolution>('720p');
   const [resolutionMenuOpen, setResolutionMenuOpen] = useState(false);
@@ -108,9 +121,10 @@ export default function App() {
   const [clips, setClips] = useState<TimelineClip[]>([]);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
 
-  // DSP State
-  const [activeFilterIds, setActiveFilterIds] = useState<string[]>([]);
-  const [filterIntensities, setFilterIntensities] = useState<Record<string, number>>({});
+  // Dual-Mode DSP Effect Rack State
+  const [effectMode, setEffectMode] = useState<EffectManagementMode>('single');
+  const [activeEffects, setActiveEffects] = useState<ActiveEffectEntry[]>([]);
+  const [activeStudioPresetId, setActiveStudioPresetId] = useState<string | null>(null);
   const [manualParams, setManualParams] = useState<DspParams>(() => ({
     ...DEFAULT_DSP_PARAMS,
     eq: { ...DEFAULT_EQ },
@@ -153,6 +167,7 @@ export default function App() {
   const lastTickPerfRef = useRef<number>(0);
   const playheadRef = useRef<number>(0);
   const liveSpeedRef = useRef<number>(1);
+  const themeRef = useRef<ThemeMode>(theme);
 
   const copy = t(lang);
 
@@ -162,24 +177,53 @@ export default function App() {
     document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
   }, [lang]);
 
+  // Sync Light/Dark theme class + meta theme-color
+  useEffect(() => {
+    themeRef.current = theme;
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) {
+      meta.setAttribute('content', theme === 'dark' ? '#090A0D' : '#F8FAFC');
+    }
+    try {
+      localStorage.setItem('asp-theme', theme);
+    } catch {
+      // ignore storage quota
+    }
+  }, [theme]);
+
   // Load saved local projects & favorite presets on boot + subscribe to AudioEffectManager
   useEffect(() => {
     listLocalProjects().then(setLocalProjects).catch(() => {});
     listFilterPresetsLocally().then(setSavedPresets).catch(() => {});
     const unsubscribe = audioEffectManager.subscribe((st) => {
+      setEffectMode(st.mode);
+      setActiveEffects(st.activeEffects);
       setIsPreviewPlaying(st.isPreviewPlaying && st.previewKind === 'filter');
     });
     return unsubscribe;
   }, []);
 
-  const activeFilters = useMemo(
-    () => activeFilterIds.map((id) => getFilterById(id)).filter((f): f is FilterDefinition => !!f),
-    [activeFilterIds]
+  const activeFilterIds = useMemo(
+    () => activeEffects.map((e) => e.id),
+    [activeEffects]
   );
 
+  const filterIntensities = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const e of activeEffects) map[e.id] = e.strength;
+    return map;
+  }, [activeEffects]);
+
   const effectiveParams = useMemo(
-    () => computeEffectiveDspParams(activeFilters, filterIntensities, manualParams, paramOverrides),
-    [activeFilters, filterIntensities, manualParams, paramOverrides]
+    () =>
+      computeEffectiveParamsFromEntries(
+        activeEffects,
+        getFilterById,
+        manualParams,
+        paramOverrides
+      ),
+    [activeEffects, manualParams, paramOverrides]
   );
 
   // Push live DSP updates immediately while playing
@@ -228,10 +272,11 @@ export default function App() {
     const c2d = canvas.getContext('2d');
     if (!c2d) return;
 
+    const isLight = themeRef.current === 'light';
     const { bins, rms } = studioAudioEngine.getMeterLevels();
     const w = canvas.width;
     const h = canvas.height;
-    c2d.fillStyle = '#08090C';
+    c2d.fillStyle = isLight ? '#f1f5f9' : '#08090C';
     c2d.fillRect(0, 0, w, h);
 
     const barCount = bins.length;
@@ -241,11 +286,11 @@ export default function App() {
     for (let i = 0; i < barCount; i++) {
       const mag = (bins[i] ?? 0) / 255;
       const barH = Math.max(2, mag * (h - 6));
-      c2d.fillStyle = mag > 0.78 ? '#FFFFFF' : '#1AE1EE';
+      c2d.fillStyle = mag > 0.78 ? (isLight ? '#0F172A' : '#FFFFFF') : isLight ? '#0891B2' : '#1AE1EE';
       c2d.fillRect(i * (barW + gap), h - barH, barW, barH);
     }
 
-    c2d.fillStyle = rms > 0.65 ? '#FFFFFF' : '#1AE1EE';
+    c2d.fillStyle = rms > 0.65 ? (isLight ? '#0F172A' : '#FFFFFF') : isLight ? '#0891B2' : '#1AE1EE';
     c2d.fillRect(0, 0, Math.min(w, rms * w * 1.4), 2);
   }, []);
 
@@ -615,49 +660,146 @@ export default function App() {
     [primaryWaveformAsset, addAssetToTimeline]
   );
 
-  const handleSelectExclusiveFilter = useCallback(
+  const handleSelectFilter = useCallback(
     async (filterId: string) => {
       const filter = getFilterById(filterId);
       if (!filter) return;
 
-      const cleanManual: DspParams = { ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } };
-      setActiveFilterIds([filterId]);
-      setFilterIntensities({ [filterId]: 1 });
-      setManualParams(cleanManual);
-      setParamOverrides({});
+      setActiveStudioPresetId(null);
       setBypassDsp(false);
 
-      // If timeline playback is running, flush DSP tails and apply ONLY the new filter live
+      const cleanManual: DspParams = { ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } };
+      if (effectMode === 'single') {
+        setManualParams(cleanManual);
+        setParamOverrides({});
+      }
+
       if (isPlaying) {
-        studioAudioEngine.resetDspState();
-        const nextParams = audioEffectManager.computeParamsForExclusiveEffect(
-          filterId,
-          1,
-          cleanManual,
-          {}
-        );
-        studioAudioEngine.updateLiveParams(nextParams, false, true);
-        audioEffectManager.syncExternalEffect(filterId);
+        const updatedParams = await audioEffectManager.selectEffect(filterId, {
+          strength: 1,
+          manual: effectMode === 'single' ? cleanManual : manualParams,
+          overrides: effectMode === 'single' ? {} : paramOverrides,
+          bypass: false,
+          autoPlayIfPreviewing: false,
+        });
+        studioAudioEngine.updateLiveParams(updatedParams, false, true);
         return;
       }
 
-      // Otherwise let AudioEffectManager switch exclusively and restart preview if preview was active
-      const previewParams = audioEffectManager.computeParamsForExclusiveEffect(
-        filterId,
-        1,
-        cleanManual,
-        {}
-      );
-      await audioEffectManager.selectExclusiveEffect(filterId, {
+      await audioEffectManager.selectEffect(filterId, {
         strength: 1,
-        manual: cleanManual,
-        overrides: {},
+        manual: effectMode === 'single' ? cleanManual : manualParams,
+        overrides: effectMode === 'single' ? {} : paramOverrides,
         bypass: false,
         autoPlayIfPreviewing: true,
-        previewLoader: () => loadPreviewAudio(previewParams.speed),
+        previewLoader: () => {
+          const computed = audioEffectManager.computeCurrentParams(
+            effectMode === 'single' ? cleanManual : manualParams,
+            effectMode === 'single' ? {} : paramOverrides
+          );
+          return loadPreviewAudio(computed.speed);
+        },
       });
     },
-    [isPlaying, loadPreviewAudio]
+    [effectMode, isPlaying, manualParams, paramOverrides, loadPreviewAudio]
+  );
+
+  const handleChangeEffectMode = useCallback(
+    (nextMode: EffectManagementMode) => {
+      audioEffectManager.setEffectMode(nextMode, {
+        manual: manualParams,
+        overrides: paramOverrides,
+        bypass: bypassDsp,
+      });
+      setActiveStudioPresetId(null);
+    },
+    [manualParams, paramOverrides, bypassDsp]
+  );
+
+  const handleToggleEffectEnabled = useCallback(
+    (filterId: string) => {
+      audioEffectManager.toggleEffectEnabled(filterId, {
+        manual: manualParams,
+        overrides: paramOverrides,
+        bypass: bypassDsp,
+      });
+    },
+    [manualParams, paramOverrides, bypassDsp]
+  );
+
+  const handleRemoveEffect = useCallback(
+    (filterId: string) => {
+      setActiveStudioPresetId(null);
+      audioEffectManager.removeEffect(filterId, {
+        manual: manualParams,
+        overrides: paramOverrides,
+        bypass: bypassDsp,
+      });
+    },
+    [manualParams, paramOverrides, bypassDsp]
+  );
+
+  const handleChangeEffectStrength = useCallback(
+    (filterId: string, strength: number) => {
+      audioEffectManager.setEffectStrength(filterId, strength, {
+        manual: manualParams,
+        overrides: paramOverrides,
+        bypass: bypassDsp,
+      });
+    },
+    [manualParams, paramOverrides, bypassDsp]
+  );
+
+  const handleResetFocusedEffect = useCallback(
+    (filterId: string) => {
+      const cleanManual: DspParams = { ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } };
+      setManualParams(cleanManual);
+      setParamOverrides({});
+      setActiveStudioPresetId(null);
+      audioEffectManager.setEffectStrength(filterId, 1, {
+        manual: cleanManual,
+        overrides: {},
+        bypass: bypassDsp,
+      });
+      showToast(lang === 'ar' ? 'تمت إعادة ضبط إعدادات المؤثر' : 'Reset effect settings');
+    },
+    [bypassDsp, lang, showToast]
+  );
+
+  const handleApplyStudioPreset = useCallback(
+    async (preset: StudioPreset) => {
+      const cleanManual: DspParams = { ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } };
+      const { eq: presetEq, ...presetScalars } = preset.params;
+      const overrides: Partial<Omit<DspParams, 'eq'>> & { eq?: Partial<EqBands> } = {
+        ...presetScalars,
+        ...(presetEq ? { eq: presetEq } : {}),
+      };
+
+      setManualParams(cleanManual);
+      setParamOverrides(overrides);
+      setActiveStudioPresetId(preset.id);
+      setBypassDsp(false);
+
+      const computed = await audioEffectManager.applyPreset(preset, {
+        manual: cleanManual,
+        bypass: false,
+        autoPlayIfPreviewing: !isPlaying,
+        previewLoader: !isPlaying
+          ? () => loadPreviewAudio(preset.params.speed ?? 1)
+          : undefined,
+      });
+
+      if (isPlaying) {
+        studioAudioEngine.updateLiveParams(computed, false, true);
+      }
+
+      showToast(
+        lang === 'ar'
+          ? `تم تطبيق قالب: ${preset.nameAr}`
+          : `Applied studio preset: ${preset.nameEn}`
+      );
+    },
+    [isPlaying, loadPreviewAudio, lang, showToast]
   );
 
   const handlePreviewFilter = useCallback(
@@ -674,38 +816,30 @@ export default function App() {
         setIsPlaying(false);
       }
 
-      const isSameActive = activeFilterIds[0] === filterId;
-      const nextManual = isSameActive
+      setBypassDsp(false);
+      const alreadyInRack = activeEffects.some((e) => e.id === filterId);
+      const nextManual = alreadyInRack
         ? manualParams
         : { ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } };
-      const nextOverrides = isSameActive ? paramOverrides : {};
-      const nextStrength = isSameActive ? (filterIntensities[filterId] ?? 1) : 1;
+      const nextOverrides = alreadyInRack ? paramOverrides : {};
 
-      if (!isSameActive) {
-        setActiveFilterIds([filterId]);
-        setFilterIntensities({ [filterId]: 1 });
+      if (!alreadyInRack) {
         setManualParams(nextManual);
         setParamOverrides({});
       }
-      setBypassDsp(false);
 
-      const previewParams = audioEffectManager.computeParamsForExclusiveEffect(
-        filterId,
-        nextStrength,
-        nextManual,
-        nextOverrides
-      );
-
-      await audioEffectManager.selectExclusiveEffect(filterId, {
-        strength: nextStrength,
+      await audioEffectManager.selectEffect(filterId, {
         manual: nextManual,
         overrides: nextOverrides,
         bypass: false,
         forcePreview: true,
-        previewLoader: () => loadPreviewAudio(previewParams.speed),
+        previewLoader: () => {
+          const computed = audioEffectManager.computeCurrentParams(nextManual, nextOverrides);
+          return loadPreviewAudio(computed.speed);
+        },
       });
     },
-    [isPlaying, activeFilterIds, manualParams, paramOverrides, filterIntensities, loadPreviewAudio]
+    [isPlaying, activeEffects, manualParams, paramOverrides, loadPreviewAudio]
   );
 
   const handleStopPreview = useCallback(() => {
@@ -713,19 +847,15 @@ export default function App() {
   }, []);
 
   const handleResetToOriginal = useCallback(async () => {
-    setActiveFilterIds([]);
-    setFilterIntensities({});
-    setManualParams({ ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } });
+    const cleanManual: DspParams = { ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } };
+    setManualParams(cleanManual);
     setParamOverrides({});
+    setActiveStudioPresetId(null);
     setBypassDsp(false);
 
     if (isPlaying) {
       studioAudioEngine.resetDspState();
-      studioAudioEngine.updateLiveParams(
-        { ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } },
-        false,
-        true
-      );
+      studioAudioEngine.updateLiveParams(cleanManual, false, true);
       audioEffectManager.syncExternalEffect(null);
       return;
     }
@@ -834,14 +964,9 @@ export default function App() {
     setAssets(loadedAssets);
     setTracks(project.tracks);
     setClips(project.clips);
-    const singleFilterId = project.activeFilterIds[0] ?? null;
-    setActiveFilterIds(singleFilterId ? [singleFilterId] : []);
-    setFilterIntensities(
-      singleFilterId ? { [singleFilterId]: project.filterIntensities[singleFilterId] ?? 1 } : {}
-    );
     setManualParams(project.manualParams);
     setParamOverrides(project.paramOverrides ?? {});
-    audioEffectManager.syncExternalEffect(singleFilterId);
+    audioEffectManager.syncExternalEffects(project.activeFilterIds, project.filterIntensities);
     setSelectedClipId(project.clips[0]?.id ?? null);
     setPlayheadSec(0);
     setActiveTab('voice-filters');
@@ -864,12 +989,11 @@ export default function App() {
     setAssets([]);
     setTracks(createDefaultTracks());
     setClips([]);
-    setActiveFilterIds([]);
-    setFilterIntensities({});
     setManualParams({ ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } });
     setParamOverrides({});
+    setActiveStudioPresetId(null);
     setBypassDsp(false);
-    audioEffectManager.syncExternalEffect(null);
+    audioEffectManager.syncExternalEffects([]);
     setSelectedClipId(null);
     setPlayheadSec(0);
     showToast(lang === 'ar' ? 'تمت تهيئة مشروع جديد' : 'Started a fresh project');
@@ -918,16 +1042,16 @@ export default function App() {
     RESOLUTION_OPTIONS.find((r) => r.value === selectedResolution)?.label ?? '720P';
 
   const sheetTabs: Array<{ id: SheetTab; labelAr: string; labelEn: string }> = [
-    { id: 'voice-filters', labelAr: 'فلاتر الصوت', labelEn: 'Voice Filters' },
-    { id: 'character-voices', labelAr: 'صوت الشخصيات المتكلمة', labelEn: 'Character Voices' },
-    { id: 'sound-console', labelAr: 'لوحة الصوت', labelEn: 'Sound Console' },
+    { id: 'voice-filters', labelAr: 'فلاتر الصوت والاستوديو', labelEn: 'Voice & Studio Filters' },
+    { id: 'character-voices', labelAr: 'تغيير الصوت والشخصيات', labelEn: 'Voice Changer' },
+    { id: 'sound-console', labelAr: 'لوحة التحكم الاحترافية', labelEn: 'Pro Sound Console' },
     { id: 'timeline', labelAr: 'التايم لاين', labelEn: 'Timeline' },
-    { id: 'sfx', labelAr: 'المؤثرات', labelEn: 'Effects' },
-    { id: 'projects', labelAr: 'المشاريع', labelEn: 'Projects' },
+    { id: 'sfx', labelAr: 'مكتبة المؤثرات', labelEn: 'SFX Library' },
+    { id: 'projects', labelAr: 'المشاريع والحساب', labelEn: 'Projects' },
   ];
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#000000] text-slate-100">
+    <div className="min-h-[100dvh] flex flex-col bg-slate-50 text-slate-900 dark:bg-[#000000] dark:text-slate-100 transition-colors">
       {/* Hidden global media file input */}
       <input
         ref={fileInputRef}
@@ -941,17 +1065,17 @@ export default function App() {
         }}
       />
 
-      {/* CapCut-Inspired Compact Top Bar */}
-      <header className="sticky top-0 z-30 bg-[#090A0D]/95 backdrop-blur border-b border-white/5">
-        <div className="mx-auto max-w-[1440px] flex items-center justify-between gap-2 px-3 sm:px-5 h-14">
-          {/* Start Edge (Right in RTL): Close/Reset, Search, Import, Lang */}
-          <div className="flex items-center gap-1 sm:gap-1.5">
+      {/* Top Studio Header Bar */}
+      <header className="sticky top-0 z-30 bg-white/90 dark:bg-[#090A0D]/95 backdrop-blur border-b border-slate-200 dark:border-white/5 pt-[env(safe-area-inset-top)]">
+        <div className="mx-auto max-w-[1440px] flex items-center justify-between gap-1.5 sm:gap-2 px-2.5 sm:px-5 h-12 sm:h-14">
+          {/* Start Edge: Close/Reset, Search, Import, Lang, Theme Toggle */}
+          <div className="flex items-center gap-0.5 sm:gap-1.5 min-w-0">
             <button
               type="button"
               onClick={handleNewProject}
               aria-label={lang === 'ar' ? 'مشروع جديد / مسح' : 'Reset / New Project'}
               title={lang === 'ar' ? 'مشروع جديد / مسح' : 'Reset / New Project'}
-              className="flex h-10 w-10 items-center justify-center rounded-lg text-slate-200 hover:bg-[#282A30] hover:text-white transition-colors"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-[#282A30] transition-colors"
             >
               <X className="w-5 h-5" />
             </button>
@@ -966,10 +1090,10 @@ export default function App() {
               }}
               aria-label={copy.searchFilters}
               title={copy.searchFilters}
-              className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors ${
+              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg transition-colors ${
                 filterSearchOpen
-                  ? 'bg-[#282A30] text-[#1AE1EE]'
-                  : 'text-slate-200 hover:bg-[#282A30] hover:text-white'
+                  ? 'bg-cyan-50 dark:bg-[#282A30] text-cyan-700 dark:text-[#1AE1EE]'
+                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-[#282A30]'
               }`}
             >
               <Search className="w-5 h-5" />
@@ -981,18 +1105,28 @@ export default function App() {
               onClick={() => fileInputRef.current?.click()}
               aria-label={copy.importMedia}
               title={copy.importMedia}
-              className="flex h-10 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-slate-200 hover:bg-[#282A30] hover:text-white transition-colors"
+              className="flex h-10 shrink-0 items-center gap-1.5 rounded-lg px-2 sm:px-2.5 text-xs font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-[#282A30] transition-colors"
             >
-              <Upload className="w-4 h-4 text-[#1AE1EE]" />
+              <Upload className="w-4 h-4 text-cyan-600 dark:text-[#1AE1EE]" />
               <span className="hidden sm:inline">{copy.importMedia}</span>
             </button>
 
             <button
               type="button"
               onClick={() => setLang((prev) => (prev === 'ar' ? 'en' : 'ar'))}
-              className="rounded-lg bg-[#282A30] px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-[#32353E] whitespace-nowrap"
+              className="h-9 shrink-0 rounded-lg bg-slate-100 dark:bg-[#282A30] px-2 sm:px-2.5 text-[11px] font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-[#32353E] whitespace-nowrap border border-slate-200 dark:border-transparent"
             >
               {lang === 'ar' ? 'EN' : 'عربي'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+              aria-label={theme === 'dark' ? copy.lightMode : copy.darkMode}
+              title={theme === 'dark' ? copy.lightMode : copy.darkMode}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-slate-100 dark:bg-[#282A30] text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-[#32353E] border border-slate-200 dark:border-transparent transition-colors"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-slate-700" />}
             </button>
 
             <PWAInstallButton lang={lang} />
@@ -1000,30 +1134,30 @@ export default function App() {
 
           {/* Center Wordmark (visible on medium+ screens) */}
           <div className="hidden md:flex items-center gap-2 min-w-0">
-            <span className="text-sm font-bold tracking-tight text-white truncate">
+            <span className="text-sm font-bold tracking-tight text-slate-900 dark:text-white truncate">
               {copy.appName}
             </span>
           </div>
 
-          {/* End Edge (Left in RTL): Resolution Dropdown + Cyan Export Button */}
-          <div className="flex items-center gap-2 shrink-0 relative">
+          {/* End Edge: Resolution Dropdown + Cyan Export Button */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 relative">
             <div className="relative">
               <button
                 type="button"
                 aria-haspopup="listbox"
                 aria-expanded={resolutionMenuOpen}
                 onClick={() => setResolutionMenuOpen((o) => !o)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#282A30] hover:bg-[#32353E] px-3 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap"
+                className="inline-flex h-9 items-center gap-1 rounded-lg bg-slate-100 dark:bg-[#282A30] hover:bg-slate-200 dark:hover:bg-[#32353E] border border-slate-200 dark:border-transparent px-2.5 sm:px-3 text-xs font-semibold text-slate-800 dark:text-white transition-colors whitespace-nowrap"
               >
                 <span dir="ltr">{currentResLabel}</span>
-                <ChevronDown className="w-3.5 h-3.5 text-slate-300" />
+                <ChevronDown className="w-3.5 h-3.5 text-slate-500 dark:text-slate-300" />
               </button>
 
               {resolutionMenuOpen && (
                 <div
                   role="listbox"
                   aria-label={lang === 'ar' ? 'دقة التصدير' : 'Export Resolution'}
-                  className="absolute end-0 mt-1.5 w-28 rounded-xl border border-white/10 bg-[#18191D] p-1 shadow-2xl z-40"
+                  className="absolute end-0 mt-1.5 w-28 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#18191D] p-1 shadow-2xl z-40"
                 >
                   {RESOLUTION_OPTIONS.map((res) => (
                     <button
@@ -1037,8 +1171,8 @@ export default function App() {
                       }}
                       className={`w-full flex items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition-colors ${
                         selectedResolution === res.value
-                          ? 'bg-[#1AE1EE] text-[#05080D] font-bold'
-                          : 'text-slate-200 hover:bg-[#282A30]'
+                          ? 'bg-cyan-600 dark:bg-[#1AE1EE] text-white dark:text-[#05080D] font-bold'
+                          : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#282A30]'
                       }`}
                     >
                       <span dir="ltr">{res.label}</span>
@@ -1052,7 +1186,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setIsExportOpen(true)}
-              className="rounded-lg bg-[#1AE1EE] hover:bg-[#3CEBF6] px-4 py-2 text-xs font-bold text-[#05080D] transition-colors whitespace-nowrap"
+              className="h-9 rounded-lg bg-cyan-600 dark:bg-[#1AE1EE] hover:bg-cyan-500 dark:hover:bg-[#3CEBF6] px-3 sm:px-4 text-xs font-bold text-white dark:text-[#05080D] transition-colors whitespace-nowrap"
             >
               {copy.exportBtn}
             </button>
@@ -1066,7 +1200,7 @@ export default function App() {
           {statusNotice && (
             <div
               role="status"
-              className="rounded-xl border border-[#1AE1EE]/40 bg-[#18191D] px-4 py-2 text-xs text-[#1AE1EE]"
+              className="rounded-xl border border-cyan-500/40 dark:border-[#1AE1EE]/40 bg-white dark:bg-[#18191D] px-4 py-2 text-xs font-medium text-cyan-700 dark:text-[#1AE1EE] shadow-xs"
             >
               {statusNotice}
             </div>
@@ -1074,7 +1208,7 @@ export default function App() {
           {errorNotice && (
             <div
               role="alert"
-              className="rounded-xl border border-red-500/40 bg-red-950/60 px-4 py-2 text-xs text-red-200"
+              className="rounded-xl border border-red-500/40 bg-red-50 dark:bg-red-950/60 px-4 py-2 text-xs font-medium text-red-700 dark:text-red-200"
             >
               {errorNotice}
             </div>
@@ -1085,9 +1219,8 @@ export default function App() {
       {/* Main Studio Workspace: Vertical Stack on Mobile, 2-Column Split on Desktop */}
       <main className="flex-1 mx-auto w-full max-w-[1440px] flex flex-col lg:grid lg:grid-cols-12 lg:gap-5 lg:px-5 lg:py-4">
         {/* Preview Monitor + Minimalist Transport Bar */}
-        <section className="lg:col-span-5 flex flex-col justify-start gap-2.5 bg-[#000000] px-3 pt-2 pb-1 lg:p-0 lg:sticky lg:top-16 lg:self-start">
-          {/* Center Stage Frame */}
-          <div className="relative mx-auto w-full max-w-[330px] sm:max-w-[420px] lg:max-w-full aspect-[4/5] sm:aspect-video lg:aspect-[4/3] rounded-xl bg-[#08090C] border border-white/10 overflow-hidden flex flex-col items-center justify-center">
+        <section className="lg:col-span-5 flex flex-col justify-start gap-2 bg-slate-50 dark:bg-[#000000] px-2.5 pt-2 pb-1 sm:px-4 lg:p-0 lg:sticky lg:top-16 lg:self-start">
+          <div className="relative mx-auto w-full sm:max-w-[460px] lg:max-w-full aspect-video max-h-[205px] sm:max-h-none lg:aspect-[4/3] rounded-xl bg-white dark:bg-[#08090C] border border-slate-200 dark:border-white/10 overflow-hidden flex flex-col items-center justify-center shadow-xs dark:shadow-none">
             {activeVideoAsset ? (
               <video
                 ref={videoPreviewRef}
@@ -1103,18 +1236,18 @@ export default function App() {
                 className="w-full h-full object-contain bg-black"
               />
             ) : assets.length === 0 ? (
-              <div className="p-5 text-center space-y-3 max-w-xs">
-                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#18191D] border border-white/10 text-[#1AE1EE]">
-                  <Film className="w-6 h-6" />
+              <div className="p-3 sm:p-5 text-center space-y-2 sm:space-y-3 max-w-xs">
+                <div className="mx-auto flex h-9 w-9 sm:h-12 sm:w-12 items-center justify-center rounded-xl sm:rounded-2xl bg-slate-100 dark:bg-[#18191D] border border-slate-200 dark:border-white/10 text-cyan-600 dark:text-[#1AE1EE]">
+                  <Film className="w-4 h-4 sm:w-6 sm:h-6" />
                 </div>
-                <h1 className="text-sm font-bold text-white">{copy.noMediaTitle}</h1>
-                <p className="text-[11px] text-slate-400 leading-relaxed">{copy.noMediaDesc}</p>
-                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                <h1 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white leading-snug">{copy.noMediaTitle}</h1>
+                <p className="hidden sm:block text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">{copy.noMediaDesc}</p>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5">
                   <button
                     type="button"
                     disabled={isBusy}
                     onClick={() => fileInputRef.current?.click()}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#1AE1EE] hover:bg-[#3CEBF6] px-3.5 py-2 text-xs font-bold text-[#05080D]"
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-cyan-600 dark:bg-[#1AE1EE] hover:bg-cyan-500 dark:hover:bg-[#3CEBF6] px-3 py-1.5 sm:px-3.5 sm:py-2 text-xs font-bold text-white dark:text-[#05080D]"
                   >
                     <Upload className="w-3.5 h-3.5" />
                     <span>{copy.importMedia}</span>
@@ -1123,22 +1256,22 @@ export default function App() {
                     type="button"
                     disabled={isBusy}
                     onClick={handleLoadDemoSample}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#282A30] hover:bg-[#32353E] px-3.5 py-2 text-xs font-semibold text-white border border-white/10"
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-slate-100 dark:bg-[#282A30] hover:bg-slate-200 dark:hover:bg-[#32353E] px-3 py-1.5 sm:px-3.5 sm:py-2 text-xs font-semibold text-slate-800 dark:text-white border border-slate-200 dark:border-white/10"
                   >
-                    <Wand2 className="w-3.5 h-3.5 text-[#1AE1EE]" />
+                    <Wand2 className="w-3.5 h-3.5 text-cyan-600 dark:text-[#1AE1EE]" />
                     <span>{copy.loadDemo}</span>
                   </button>
                 </div>
               </div>
             ) : (
-              <div className="flex flex-col items-center justify-center gap-2 px-4 text-center my-auto">
-                <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-[#18191D] border border-white/10 text-[#1AE1EE]">
-                  <FileAudio className="w-7 h-7" />
+              <div className="flex flex-col items-center justify-center gap-1.5 sm:gap-2 px-4 text-center my-auto">
+                <div className="flex h-11 w-11 sm:h-14 sm:w-14 items-center justify-center rounded-xl sm:rounded-2xl bg-slate-100 dark:bg-[#18191D] border border-slate-200 dark:border-white/10 text-cyan-600 dark:text-[#1AE1EE]">
+                  <FileAudio className="w-5 h-5 sm:w-7 sm:h-7" />
                 </div>
-                <div className="text-xs font-semibold text-white truncate max-w-[260px]">
+                <div className="text-xs font-semibold text-slate-900 dark:text-white truncate max-w-[240px] sm:max-w-[280px]">
                   {primaryWaveformAsset?.name}
                 </div>
-                <div dir="ltr" className="text-[11px] text-slate-400 tabular-nums">
+                <div dir="ltr" className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                   {primaryWaveformAsset?.sampleRate ?? 44100} Hz · {primaryWaveformAsset?.channels ?? 2} ch
                 </div>
               </div>
@@ -1151,28 +1284,28 @@ export default function App() {
                 width={480}
                 height={36}
                 aria-label="Audio spectrum analyzer"
-                className="w-full h-9 border-t border-white/10 mt-auto shrink-0"
+                className="w-full h-7 sm:h-9 border-t border-slate-200 dark:border-white/10 mt-auto shrink-0"
               />
             )}
           </div>
 
           {/* Interactive Wavesurfer Strip */}
           {primaryWaveformAsset && (
-            <div className="mt-2 mx-auto w-full max-w-[330px] sm:max-w-[420px] lg:max-w-full">
+            <div className="mx-auto w-full sm:max-w-[460px] lg:max-w-full">
               <WavesurferPreview
                 asset={primaryWaveformAsset}
                 playheadSec={playheadSec}
                 durationSec={totalDurationSec}
+                theme={theme}
                 onSeek={handleSeek}
               />
             </div>
           )}
 
-          {/* Minimalist Transport Bar matching Screenshot */}
-          <div className="mx-auto w-full max-w-[360px] sm:max-w-[440px] lg:max-w-full flex items-center justify-between gap-2 py-2 px-1">
-            {/* Start side: Timecode & Save Local */}
-            <div className="flex items-center gap-1.5 min-w-0">
-              <span dir="ltr" className="text-[11px] text-slate-300 tabular-nums">
+          {/* Minimalist Transport Bar */}
+          <div className="mx-auto w-full sm:max-w-[460px] lg:max-w-full flex items-center justify-between gap-2 py-1 sm:py-2 px-1">
+            <div className="flex items-center gap-1 min-w-0">
+              <span dir="ltr" className="text-[11px] text-slate-600 dark:text-slate-300 tabular-nums whitespace-nowrap">
                 {formatTimecode(playheadSec)} / {formatTimecode(totalDurationSec)}
               </span>
               <button
@@ -1180,18 +1313,17 @@ export default function App() {
                 onClick={handleSaveLocalProject}
                 aria-label={copy.saveLocal}
                 title={copy.saveLocal}
-                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-300 hover:bg-[#282A30] hover:text-white"
+                className="flex h-10 w-10 items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-[#282A30] hover:text-slate-900 dark:hover:text-white"
               >
                 <Save className="w-4 h-4" />
               </button>
             </div>
 
-            {/* Center: Play / Pause */}
             <button
               type="button"
               onClick={handleTogglePlay}
               aria-label={isPlaying ? copy.pause : copy.play}
-              className="flex h-11 w-11 items-center justify-center rounded-full text-white hover:bg-[#282A30] transition-colors"
+              className="flex h-11 w-11 items-center justify-center rounded-full text-slate-900 dark:text-white hover:bg-slate-200 dark:hover:bg-[#282A30] transition-colors"
             >
               {isPlaying ? (
                 <Pause className="w-6 h-6 fill-current" />
@@ -1200,17 +1332,16 @@ export default function App() {
               )}
             </button>
 
-            {/* End side: Quick Demo / Diamond Sparkle + Quick A/B */}
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1">
               {assets.length > 0 && (
                 <button
                   type="button"
                   onClick={() => setBypassDsp((b) => !b)}
                   aria-pressed={bypassDsp}
-                  className={`rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors ${
+                  className={`h-9 rounded-lg px-2.5 text-[11px] font-semibold transition-colors ${
                     bypassDsp
-                      ? 'bg-amber-500/20 text-amber-300'
-                      : 'bg-[#282A30] text-slate-200 hover:bg-[#32353E]'
+                      ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                      : 'bg-slate-200 dark:bg-[#282A30] text-slate-800 dark:text-slate-200 hover:bg-slate-300 dark:hover:bg-[#32353E]'
                   }`}
                 >
                   {bypassDsp ? (lang === 'ar' ? 'أصلي' : 'Dry') : 'DSP'}
@@ -1229,7 +1360,7 @@ export default function App() {
                 }}
                 aria-label={assets.length === 0 ? copy.loadDemo : copy.navSfx}
                 title={assets.length === 0 ? copy.loadDemo : copy.navSfx}
-                className="flex h-10 w-10 items-center justify-center rounded-lg text-slate-200 hover:bg-[#282A30] hover:text-[#1AE1EE] transition-colors"
+                className="flex h-10 w-10 items-center justify-center rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-[#282A30] hover:text-cyan-600 dark:hover:text-[#1AE1EE] transition-colors"
               >
                 <Sparkles className="w-5 h-5" />
               </button>
@@ -1237,14 +1368,13 @@ export default function App() {
           </div>
         </section>
 
-        {/* Docked CapCut-Style Dark Sheet (#18191D) */}
-        <section className="lg:col-span-7 flex-1 flex flex-col rounded-t-2xl lg:rounded-2xl bg-[#18191D] border-t lg:border border-white/10 overflow-hidden">
-          {/* Tab Strip + Checkmark Button */}
-          <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 sm:px-4">
+        {/* Docked Pro Studio Sheet */}
+        <section className="lg:col-span-7 flex-1 flex flex-col rounded-t-2xl lg:rounded-2xl bg-white dark:bg-[#18191D] border-t lg:border border-slate-200 dark:border-white/10 overflow-hidden pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-sm dark:shadow-none">
+          <div className="flex items-center justify-between gap-1.5 sm:gap-2 border-b border-slate-200 dark:border-white/10 px-2.5 sm:px-4">
             <div
               role="tablist"
               aria-label="Studio workspace sections"
-              className="flex items-center gap-4 sm:gap-5 overflow-x-auto no-scrollbar"
+              className="flex items-center gap-3.5 sm:gap-5 overflow-x-auto no-scrollbar"
             >
               {sheetTabs.map((tab) => {
                 const isSelected = activeTab === tab.id;
@@ -1255,13 +1385,13 @@ export default function App() {
                     role="tab"
                     aria-selected={isSelected}
                     onClick={() => setActiveTab(tab.id)}
-                    className={`relative py-3 text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 transition-colors ${
-                      isSelected ? 'text-white' : 'text-slate-400 hover:text-slate-200'
+                    className={`relative min-h-[44px] py-2.5 text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                      isSelected ? 'text-slate-900 dark:text-white' : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                     }`}
                   >
                     <span>{lang === 'ar' ? tab.labelAr : tab.labelEn}</span>
                     {isSelected && (
-                      <span className="absolute bottom-0 inset-x-1/4 h-[3px] rounded-full bg-[#1AE1EE]" />
+                      <span className="absolute bottom-0 inset-x-1/4 h-[3px] rounded-full bg-cyan-600 dark:bg-[#1AE1EE]" />
                     )}
                   </button>
                 );
@@ -1273,30 +1403,32 @@ export default function App() {
               onClick={handleSaveLocalProject}
               aria-label={lang === 'ar' ? 'تأكيد وحفظ محلياً' : 'Apply & Save Locally'}
               title={lang === 'ar' ? 'تأكيد وحفظ محلياً' : 'Apply & Save Locally'}
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-white hover:bg-[#282A30] hover:text-[#1AE1EE] transition-colors"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-slate-700 dark:text-white hover:bg-slate-100 dark:hover:bg-[#282A30] hover:text-cyan-600 dark:hover:text-[#1AE1EE] transition-colors"
             >
               <Check className="w-5 h-5" />
             </button>
           </div>
 
-          {/* Active Sheet Content */}
-          <div className="flex-1 p-3 sm:p-4 overflow-y-auto">
+          <div className="flex-1 p-2.5 sm:p-4 overflow-y-auto">
             {(activeTab === 'voice-filters' || activeTab === 'character-voices') && (
               <FiltersPanel
                 lang={lang}
-                presetCategory={activeTab === 'character-voices' ? 'human' : 'all'}
+                presetCategory={activeTab === 'character-voices' ? 'voice-change' : 'all'}
                 searchOpen={filterSearchOpen}
                 onSearchOpenChange={setFilterSearchOpen}
-                activeFilterIds={activeFilterIds}
-                filterIntensities={filterIntensities}
+                effectMode={effectMode}
+                onChangeEffectMode={handleChangeEffectMode}
+                activeEffects={activeEffects}
+                activeStudioPresetId={activeStudioPresetId}
                 effectiveParams={effectiveParams}
                 bypassDsp={bypassDsp}
                 isPreviewPlaying={isPreviewPlaying}
                 savedPresets={savedPresets}
-                onToggleFilter={handleSelectExclusiveFilter}
-                onChangeIntensity={(id, val) =>
-                  setFilterIntensities((prev) => ({ ...prev, [id]: val }))
-                }
+                onSelectFilter={handleSelectFilter}
+                onToggleEffectEnabled={handleToggleEffectEnabled}
+                onRemoveEffect={handleRemoveEffect}
+                onChangeEffectStrength={handleChangeEffectStrength}
+                onResetFocusedEffect={handleResetFocusedEffect}
                 onChangeManualParam={(key, val) =>
                   setParamOverrides((prev) => ({ ...prev, [key]: val }))
                 }
@@ -1304,27 +1436,26 @@ export default function App() {
                 onStopPreview={handleStopPreview}
                 onToggleBypass={() => setBypassDsp((b) => !b)}
                 onClearAllFilters={handleResetToOriginal}
+                onApplyStudioPreset={handleApplyStudioPreset}
                 onSavePreset={async (name) => {
                   const preset: CustomFilterPreset = {
                     id: `preset-${Date.now().toString(36)}`,
                     name,
-                    activeFilterIds: activeFilterIds.slice(0, 1),
+                    activeFilterIds,
                     params: { ...effectiveParams, eq: { ...effectiveParams.eq } },
                     createdAt: Date.now(),
                   };
                   await saveFilterPresetLocally(preset);
                   setSavedPresets(await listFilterPresetsLocally());
-                  showToast(lang === 'ar' ? `تم حفظ المفضلة: ${name}` : `Saved preset: ${name}`);
+                  showToast(lang === 'ar' ? `تم حفظ الفلتر المخصص: ${name}` : `Saved custom filter: ${name}`);
                 }}
                 onApplyPreset={(preset) => {
                   audioEffectManager.stopPreview();
-                  const singleId = preset.activeFilterIds[0] ?? null;
-                  setActiveFilterIds(singleId ? [singleId] : []);
-                  setFilterIntensities(singleId ? { [singleId]: 1 } : {});
+                  audioEffectManager.syncExternalEffects(preset.activeFilterIds);
                   setManualParams({ ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } });
                   setParamOverrides(preset.params);
+                  setActiveStudioPresetId(null);
                   setBypassDsp(false);
-                  audioEffectManager.syncExternalEffect(singleId);
                   showToast(lang === 'ar' ? `تم تطبيق: ${preset.name}` : `Applied: ${preset.name}`);
                 }}
                 onDeletePreset={async (id) => {
@@ -1465,15 +1596,13 @@ export default function App() {
                     manualParams?: DspParams;
                     paramOverrides?: Partial<Omit<DspParams, 'eq'>> & { eq?: Partial<EqBands> };
                   };
-                  const singleId = s.activeFilterIds?.[0] ?? null;
-                  setActiveFilterIds(singleId ? [singleId] : []);
-                  setFilterIntensities(
-                    singleId ? { [singleId]: s.filterIntensities?.[singleId] ?? 1 } : {}
-                  );
                   if (s.manualParams) setManualParams(s.manualParams);
                   setParamOverrides(s.paramOverrides ?? {});
                   setBypassDsp(false);
-                  audioEffectManager.syncExternalEffect(singleId);
+                  audioEffectManager.syncExternalEffects(
+                    s.activeFilterIds ?? [],
+                    s.filterIntensities ?? {}
+                  );
                   setProjectName(cp.name);
                   setActiveTab('voice-filters');
                   showToast(
@@ -1494,22 +1623,22 @@ export default function App() {
           role="dialog"
           aria-modal="true"
           aria-label={lang === 'ar' ? 'معاينة الملف قبل التحرير' : 'Pre-Import Preview'}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 p-2 sm:p-4"
         >
-          <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[#18191D] p-5 space-y-4">
-            <h2 className="text-base font-semibold text-white">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#18191D] p-4 sm:p-5 space-y-4">
+            <h2 className="text-base font-semibold text-slate-900 dark:text-white">
               {lang === 'ar' ? 'معاينة الملف قبل الاستيراد' : 'Preview File Before Editing'}
             </h2>
 
-            <div className="text-xs text-slate-400 space-y-1">
-              <div className="font-medium text-slate-200 truncate">{pendingFilePreview.file.name}</div>
+            <div className="text-xs text-slate-600 dark:text-slate-400 space-y-1">
+              <div className="font-medium text-slate-800 dark:text-slate-200 truncate">{pendingFilePreview.file.name}</div>
               <div className="tabular-nums">
                 {(pendingFilePreview.file.size / (1024 * 1024)).toFixed(2)} MB
               </div>
             </div>
 
             {pendingFilePreview.warning === 'mobile-caution' && (
-              <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 p-2.5 text-xs text-amber-200">
+              <div className="rounded-lg border border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 p-2.5 text-xs text-amber-800 dark:text-amber-200">
                 {lang === 'ar'
                   ? 'ملف كبير نسبياً: يُنصح بتحريره على الكمبيوتر أو إغلاق التطبيقات الأخرى على الهاتف لتجنب امتلاء الذاكرة.'
                   : 'Large media file: close background tabs on mobile for smooth local processing.'}
@@ -1520,7 +1649,7 @@ export default function App() {
               <video
                 src={pendingFilePreview.objectUrl}
                 controls
-                className="w-full rounded-lg bg-black max-h-56"
+                className="w-full rounded-lg bg-black max-h-52 sm:max-h-56"
               />
             ) : (
               <audio src={pendingFilePreview.objectUrl} controls className="w-full" />
@@ -1533,7 +1662,7 @@ export default function App() {
                   URL.revokeObjectURL(pendingFilePreview.objectUrl);
                   setPendingFilePreview(null);
                 }}
-                className="rounded-xl border border-white/10 bg-[#282A30] px-4 py-2 text-xs font-medium text-slate-200 hover:bg-[#32353E]"
+                className="min-h-[42px] rounded-xl border border-slate-300 dark:border-white/10 bg-slate-100 dark:bg-[#282A30] px-4 py-2 text-xs font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-[#32353E]"
               >
                 {lang === 'ar' ? 'إلغاء' : 'Cancel'}
               </button>
@@ -1541,7 +1670,7 @@ export default function App() {
                 type="button"
                 disabled={isBusy}
                 onClick={confirmImportPendingFile}
-                className="rounded-xl bg-[#1AE1EE] px-4 py-2 text-xs font-bold text-[#05080D] hover:bg-[#3CEBF6]"
+                className="min-h-[42px] rounded-xl bg-cyan-600 dark:bg-[#1AE1EE] px-4 py-2 text-xs font-bold text-white dark:text-[#05080D] hover:bg-cyan-500 dark:hover:bg-[#3CEBF6]"
               >
                 {isBusy
                   ? lang === 'ar'

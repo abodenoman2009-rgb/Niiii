@@ -1,17 +1,19 @@
 import { useEffect, useRef } from 'react';
 import WaveSurfer from 'wavesurfer.js';
-import type { MediaAsset } from '../types/studio';
+import type { MediaAsset, ThemeMode } from '../types/studio';
 
 interface WavesurferPreviewProps {
   asset: MediaAsset | null;
   playheadSec: number;
   durationSec: number;
+  theme?: ThemeMode;
   onSeek: (timeSec: number) => void;
 }
 
 export function WavesurferPreview({
   asset,
   playheadSec,
+  theme = 'dark',
   onSeek,
 }: WavesurferPreviewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -23,16 +25,17 @@ export function WavesurferPreview({
     const container = containerRef.current;
     if (!container || !asset) return;
 
+    const isLight = theme === 'light';
     const ws = WaveSurfer.create({
       container,
-      waveColor: '#3D414D',
-      progressColor: '#1AE1EE',
-      cursorColor: '#FFFFFF',
+      waveColor: isLight ? '#94A3B8' : '#3D414D',
+      progressColor: isLight ? '#0891B2' : '#1AE1EE',
+      cursorColor: isLight ? '#0F172A' : '#FFFFFF',
       cursorWidth: 2,
       barWidth: 2,
       barGap: 1.5,
       barRadius: 2,
-      height: 52,
+      height: typeof window !== 'undefined' && window.innerWidth < 640 ? 40 : 52,
       normalize: true,
       interact: true,
       url: asset.objectUrl,
@@ -47,7 +50,7 @@ export function WavesurferPreview({
       ws.destroy();
       wsRef.current = null;
     };
-  }, [asset?.id, asset?.objectUrl]);
+  }, [asset?.id, asset?.objectUrl, theme]);
 
   useEffect(() => {
     const ws = wsRef.current;
@@ -62,11 +65,11 @@ export function WavesurferPreview({
   }, [playheadSec, asset]);
 
   return (
-    <div className="w-full rounded-xl border border-white/10 bg-[#111216] px-3 py-1.5">
+    <div className="w-full rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#111216] px-2.5 py-1 sm:px-3 sm:py-1.5 shadow-xs dark:shadow-none">
       <div
         ref={containerRef}
         data-testid="wavesurfer-container"
-        className="w-full min-h-[52px]"
+        className="w-full min-h-[40px] sm:min-h-[52px]"
         aria-label="Waveform display"
       />
     </div>

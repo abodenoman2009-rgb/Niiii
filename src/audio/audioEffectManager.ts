@@ -1,6 +1,18 @@
-import type { DspParams, EqBands, FilterDefinition } from '../types/studio';
+import type {
+  ActiveEffectEntry,
+  DspParams,
+  EffectManagementMode,
+  EqBands,
+  FilterDefinition,
+  StudioPreset,
+} from '../types/studio';
 import { studioAudioEngine } from './audioEngine';
-import { computeEffectiveDspParams, DEFAULT_DSP_PARAMS, DEFAULT_EQ } from './dspMath';
+import {
+  computeEffectiveDspParams,
+  computeEffectiveParamsFromEntries,
+  DEFAULT_DSP_PARAMS,
+  DEFAULT_EQ,
+} from './dspMath';
 import { getFilterById } from './filtersCatalog';
 
 export interface EffectEngineAdapter {
@@ -17,7 +29,9 @@ export interface EffectEngineAdapter {
 }
 
 export interface EffectManagerState {
+  mode: EffectManagementMode;
   activeEffectId: string | null;
+  activeEffects: ActiveEffectEntry[];
   isPreviewPlaying: boolean;
   previewKind: 'none' | 'filter' | 'sfx';
 }
@@ -26,13 +40,27 @@ export type PreviewLoader = () => Promise<{ buffer: AudioBuffer; playbackRate: n
 
 export type ParamOverrides = Partial<Omit<DspParams, 'eq'>> & { eq?: Partial<EqBands> };
 
+export interface SelectEffectOptions {
+  strength?: number;
+  manual?: DspParams;
+  overrides?: ParamOverrides;
+  bypass?: boolean;
+  stopActivePreview?: boolean;
+  autoPlayIfPreviewing?: boolean;
+  forcePreview?: boolean;
+  previewLoader?: PreviewLoader;
+}
+
 /**
- * Central Audio Effect Manager enforcing exclusive single-effect selection,
- * immediate teardown of previous effects, race-free async cancellation on rapid clicks,
- * and clean Audio Graph state resets.
+ * Central Audio Effect Manager supporting both:
+ * - Exclusive Single-Effect Mode (default): guarantees 1 active effect at a time, immediate teardown of previous effect.
+ * - Multi-Effect Rack Mode: allows compatible chains while automatically replacing conflicting effects in the same `exclusiveGroup`.
+ * Always guards against rapid-click race conditions and duplicate AudioNodes/sources.
  */
 export class AudioEffectManager {
-  private activeEffectId: string | null = null;
+  private mode: EffectManagementMode = 'single';
+  private activeEffects: ActiveEffectEntry[] = [];
+  private customFilters: FilterDefinition[] = [];
   private isPreviewPlaying = false;
   private previewKind: 'none' | 'filter' | 'sfx' = 'none';
   private operationSeq = 0;
@@ -43,16 +71,35 @@ export class AudioEffectManager {
     this.engine = engine;
   }
 
+  private resolveFilter = (id: string): FilterDefinition | undefined => {
+    return getFilterById(id) ?? this.customFilters.find((f) => f.id === id);
+  };
+
+  setCustomFilters(filters: FilterDefinition[]): void {
+    this.customFilters = filters;
+  }
+
+  getMode(): EffectManagementMode {
+    return this.mode;
+  }
+
+  getActiveEffects(): ActiveEffectEntry[] {
+    return this.activeEffects.map((e) => ({ ...e }));
+  }
+
   getState(): EffectManagerState {
     return {
-      activeEffectId: this.activeEffectId,
+      mode: this.mode,
+      activeEffectId: this.getActiveEffectId(),
+      activeEffects: this.getActiveEffects(),
       isPreviewPlaying: this.isPreviewPlaying,
       previewKind: this.previewKind,
     };
   }
 
   getActiveEffectId(): string | null {
-    return this.activeEffectId;
+    if (this.activeEffects.length === 0) return null;
+    return this.activeEffects[this.activeEffects.length - 1].id;
   }
 
   isPreviewActive(): boolean {
@@ -73,16 +120,109 @@ export class AudioEffectManager {
     }
   }
 
+  setEffectMode(
+    nextMode: EffectManagementMode,
+    options?: {
+      manual?: DspParams;
+      overrides?: ParamOverrides;
+      bypass?: boolean;
+    }
+  ): DspParams {
+    this.mode = nextMode;
+    if (nextMode === 'single' && this.activeEffects.length > 1) {
+      const latest = this.activeEffects[this.activeEffects.length - 1];
+      this.activeEffects = [{ ...latest, enabled: true }];
+      this.engine.resetDspState();
+    }
+    const nextParams = this.computeCurrentParams(options?.manual, options?.overrides);
+    this.engine.updateLiveParams(nextParams, Boolean(options?.bypass), true);
+    this.emit();
+    return nextParams;
+  }
+
   computeParamsForExclusiveEffect(
     effectId: string | null,
     strength = 1,
     manual: DspParams = { ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } },
     overrides?: ParamOverrides
   ): DspParams {
-    const filter: FilterDefinition | undefined = effectId ? getFilterById(effectId) : undefined;
+    const filter: FilterDefinition | undefined = effectId ? this.resolveFilter(effectId) : undefined;
     const filters = filter ? [filter] : [];
     const intensities = filter ? { [filter.id]: strength } : {};
     return computeEffectiveDspParams(filters, intensities, manual, overrides);
+  }
+
+  computeCurrentParams(
+    manual: DspParams = { ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } },
+    overrides?: ParamOverrides
+  ): DspParams {
+    return computeEffectiveParamsFromEntries(
+      this.activeEffects,
+      this.resolveFilter,
+      manual,
+      overrides
+    );
+  }
+
+  /**
+   * Smart selection respecting current mode:
+   * - In `'single'` mode: behaves identically to `selectExclusiveEffect`.
+   * - In `'multi'` mode: adds effect to rack, automatically replacing any existing effect in the same `exclusiveGroup`.
+   */
+  async selectEffect(effectId: string | null, options?: SelectEffectOptions): Promise<DspParams> {
+    if (this.mode === 'single' || effectId === null) {
+      return this.selectExclusiveEffect(effectId, options);
+    }
+
+    const filter = this.resolveFilter(effectId);
+    const group = filter?.exclusiveGroup ?? `custom-${effectId}`;
+    const existingIdx = this.activeEffects.findIndex((e) => e.id === effectId);
+    const conflictIdx = this.activeEffects.findIndex((e) => e.exclusiveGroup === group);
+    const wasPreviewing = this.isPreviewPlaying && this.previewKind === 'filter';
+    const mySeq = ++this.operationSeq;
+
+    const strength = options?.strength ?? (existingIdx >= 0 ? this.activeEffects[existingIdx].strength : 1);
+    const nextEntry: ActiveEffectEntry = {
+      id: effectId,
+      enabled: true,
+      strength,
+      exclusiveGroup: group,
+    };
+
+    const isSameSingleSelection = existingIdx >= 0 && this.activeEffects[existingIdx].enabled;
+
+    if (existingIdx >= 0) {
+      this.activeEffects[existingIdx] = nextEntry;
+    } else if (conflictIdx >= 0) {
+      // Auto-replace conflicting effect in the same exclusive group
+      this.activeEffects[conflictIdx] = nextEntry;
+    } else {
+      this.activeEffects.push(nextEntry);
+    }
+
+    const shouldRestartPreview =
+      Boolean(options?.previewLoader) &&
+      (Boolean(options?.forcePreview) ||
+        (!isSameSingleSelection && wasPreviewing && options?.autoPlayIfPreviewing !== false));
+
+    if (!isSameSingleSelection || options?.forcePreview || options?.stopActivePreview) {
+      this.engine.stopAllPlayback();
+      this.engine.resetDspState();
+      if (!shouldRestartPreview) {
+        this.isPreviewPlaying = false;
+        this.previewKind = 'none';
+      }
+    }
+
+    const nextParams = this.computeCurrentParams(options?.manual, options?.overrides);
+    this.engine.updateLiveParams(nextParams, Boolean(options?.bypass), true);
+    this.emit();
+
+    if (shouldRestartPreview && options?.previewLoader) {
+      await this.runPreviewInternal(mySeq, options.previewLoader, true, 'filter');
+    }
+
+    return nextParams;
   }
 
   /**
@@ -92,19 +232,11 @@ export class AudioEffectManager {
    */
   async selectExclusiveEffect(
     effectId: string | null,
-    options?: {
-      strength?: number;
-      manual?: DspParams;
-      overrides?: ParamOverrides;
-      bypass?: boolean;
-      stopActivePreview?: boolean;
-      autoPlayIfPreviewing?: boolean;
-      forcePreview?: boolean;
-      previewLoader?: PreviewLoader;
-    }
+    options?: SelectEffectOptions
   ): Promise<DspParams> {
     const wasPreviewing = this.isPreviewPlaying && this.previewKind === 'filter';
-    const isSwitching = effectId !== this.activeEffectId;
+    const currentId = this.getActiveEffectId();
+    const isSwitching = effectId !== currentId || this.activeEffects.length > 1;
     const mySeq = ++this.operationSeq;
 
     const shouldRestartPreview =
@@ -122,8 +254,20 @@ export class AudioEffectManager {
       }
     }
 
-    // 3. Replace active effect exclusively (never accumulate multiple effects)
-    this.activeEffectId = effectId;
+    // 3. Replace active effects exclusively
+    if (effectId) {
+      const filter = this.resolveFilter(effectId);
+      this.activeEffects = [
+        {
+          id: effectId,
+          enabled: true,
+          strength: options?.strength ?? 1,
+          exclusiveGroup: filter?.exclusiveGroup ?? `custom-${effectId}`,
+        },
+      ];
+    } else {
+      this.activeEffects = [];
+    }
 
     // 4. Compute & immediately apply ONLY the new effect's DSP parameters
     const nextParams = this.computeParamsForExclusiveEffect(
@@ -137,14 +281,130 @@ export class AudioEffectManager {
 
     // 5. Start preview ONLY with the new effect if requested or switching mid-preview
     if (shouldRestartPreview && options?.previewLoader) {
-      await this.runPreviewInternal(mySeq, options.previewLoader, true, 'filter');
+      await this.runPreviewInternal(mySeq, options.previewLoader, effectId !== null && !options.bypass, 'filter');
+    }
+
+    return nextParams;
+  }
+
+  toggleEffectEnabled(
+    effectId: string,
+    options?: {
+      manual?: DspParams;
+      overrides?: ParamOverrides;
+      bypass?: boolean;
+    }
+  ): DspParams {
+    const idx = this.activeEffects.findIndex((e) => e.id === effectId);
+    if (idx >= 0) {
+      this.activeEffects[idx] = {
+        ...this.activeEffects[idx],
+        enabled: !this.activeEffects[idx].enabled,
+      };
+      this.engine.resetDspState();
+    }
+    const nextParams = this.computeCurrentParams(options?.manual, options?.overrides);
+    this.engine.updateLiveParams(nextParams, Boolean(options?.bypass), true);
+    this.emit();
+    return nextParams;
+  }
+
+  setEffectStrength(
+    effectId: string,
+    strength: number,
+    options?: {
+      manual?: DspParams;
+      overrides?: ParamOverrides;
+      bypass?: boolean;
+    }
+  ): DspParams {
+    const idx = this.activeEffects.findIndex((e) => e.id === effectId);
+    if (idx >= 0) {
+      this.activeEffects[idx] = {
+        ...this.activeEffects[idx],
+        strength: Math.max(0, Math.min(1.5, strength)),
+      };
+    }
+    const nextParams = this.computeCurrentParams(options?.manual, options?.overrides);
+    this.engine.updateLiveParams(nextParams, Boolean(options?.bypass), false);
+    this.emit();
+    return nextParams;
+  }
+
+  removeEffect(
+    effectId: string,
+    options?: {
+      manual?: DspParams;
+      overrides?: ParamOverrides;
+      bypass?: boolean;
+    }
+  ): DspParams {
+    this.activeEffects = this.activeEffects.filter((e) => e.id !== effectId);
+    this.engine.resetDspState();
+    const nextParams = this.computeCurrentParams(options?.manual, options?.overrides);
+    this.engine.updateLiveParams(nextParams, Boolean(options?.bypass), true);
+    this.emit();
+    return nextParams;
+  }
+
+  async applyPreset(
+    preset: StudioPreset,
+    options?: {
+      manual?: DspParams;
+      bypass?: boolean;
+      forcePreview?: boolean;
+      autoPlayIfPreviewing?: boolean;
+      previewLoader?: PreviewLoader;
+    }
+  ): Promise<DspParams> {
+    const wasPreviewing = this.isPreviewPlaying && this.previewKind === 'filter';
+    const mySeq = ++this.operationSeq;
+
+    const shouldRestartPreview =
+      Boolean(options?.previewLoader) &&
+      (Boolean(options?.forcePreview) || (wasPreviewing && options?.autoPlayIfPreviewing !== false));
+
+    this.engine.stopAllPlayback();
+    this.engine.resetDspState();
+    if (!shouldRestartPreview) {
+      this.isPreviewPlaying = false;
+      this.previewKind = 'none';
+    }
+
+    if (preset.filterIds.length > 1) {
+      this.mode = 'multi';
+    }
+
+    this.activeEffects = preset.filterIds.map((id) => {
+      const f = this.resolveFilter(id);
+      return {
+        id,
+        enabled: true,
+        strength: 1,
+        exclusiveGroup: f?.exclusiveGroup ?? `preset-${id}`,
+      };
+    });
+
+    const manual = options?.manual ?? { ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } };
+    const { eq: presetEq, ...presetScalars } = preset.params;
+    const overrides: ParamOverrides = {
+      ...presetScalars,
+      ...(presetEq ? { eq: presetEq } : {}),
+    };
+
+    const nextParams = this.computeCurrentParams(manual, overrides);
+    this.engine.updateLiveParams(nextParams, Boolean(options?.bypass), true);
+    this.emit();
+
+    if (shouldRestartPreview && options?.previewLoader) {
+      await this.runPreviewInternal(mySeq, options.previewLoader, !options.bypass, 'filter');
     }
 
     return nextParams;
   }
 
   /**
-   * Starts preview playback for the currently selected exclusive effect (or dry if null).
+   * Starts preview playback for the currently selected effect(s) (or dry if empty).
    */
   async startFilterPreview(previewLoader: PreviewLoader, bypass = false): Promise<boolean> {
     const mySeq = ++this.operationSeq;
@@ -223,7 +483,7 @@ export class AudioEffectManager {
   }
 
   /**
-   * Resets to "Original" (dry natural audio): clears active effect, flushes DSP state,
+   * Resets to "Original" (dry natural audio): clears active effects, flushes DSP state,
    * restores neutral parameters, and either stops preview or switches live preview to dry audio.
    */
   async resetToOriginal(options?: {
@@ -236,7 +496,7 @@ export class AudioEffectManager {
     this.engine.stopAllPlayback();
     this.engine.resetDspState();
 
-    this.activeEffectId = null;
+    this.activeEffects = [];
     const dryParams: DspParams = { ...DEFAULT_DSP_PARAMS, eq: { ...DEFAULT_EQ } };
     this.engine.updateLiveParams(dryParams, false, true);
 
@@ -257,7 +517,38 @@ export class AudioEffectManager {
    */
   syncExternalEffect(effectId: string | null) {
     this.operationSeq++;
-    this.activeEffectId = effectId;
+    if (effectId) {
+      const f = this.resolveFilter(effectId);
+      this.activeEffects = [
+        {
+          id: effectId,
+          enabled: true,
+          strength: 1,
+          exclusiveGroup: f?.exclusiveGroup ?? `custom-${effectId}`,
+        },
+      ];
+    } else {
+      this.activeEffects = [];
+    }
+    this.isPreviewPlaying = false;
+    this.previewKind = 'none';
+    this.emit();
+  }
+
+  syncExternalEffects(effectIds: string[], intensities?: Record<string, number>) {
+    this.operationSeq++;
+    if (effectIds.length > 1) {
+      this.mode = 'multi';
+    }
+    this.activeEffects = effectIds.map((id) => {
+      const f = this.resolveFilter(id);
+      return {
+        id,
+        enabled: true,
+        strength: intensities?.[id] ?? 1,
+        exclusiveGroup: f?.exclusiveGroup ?? `custom-${id}`,
+      };
+    });
     this.isPreviewPlaying = false;
     this.previewKind = 'none';
     this.emit();

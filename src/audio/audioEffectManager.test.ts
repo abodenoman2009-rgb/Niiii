@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AudioEffectManager, type EffectEngineAdapter } from './audioEffectManager';
 import { DEFAULT_DSP_PARAMS, DEFAULT_EQ } from './dspMath';
-import { FILTERS_CATALOG } from './filtersCatalog';
+import { FILTERS_CATALOG, STUDIO_PRESETS } from './filtersCatalog';
 import type { DspParams } from '../types/studio';
 
 function createMockEngine() {
@@ -203,4 +203,59 @@ test('stopping preview then selecting a new filter updates selection without aut
   assert.equal(mock.getActiveSourceCount(), 1);
   mock.triggerNaturalEnd();
   assert.equal(manager.isPreviewActive(), false);
+});
+
+test('multi-effect mode stacks compatible chains while auto-replacing conflicting exclusiveGroup entries', async () => {
+  const mock = createMockEngine();
+  const manager = new AudioEffectManager(mock.adapter);
+  manager.setEffectMode('multi');
+
+  await manager.selectEffect('studio-voice');
+  await manager.selectEffect('reverb');
+  await manager.selectEffect('woman-voice');
+
+  assert.deepEqual(
+    manager.getActiveEffects().map((e) => e.id),
+    ['studio-voice', 'reverb', 'woman-voice']
+  );
+
+  // Selecting adult-man must auto-replace woman-voice (same voice-character group)
+  await manager.selectEffect('adult-man');
+  assert.deepEqual(
+    manager.getActiveEffects().map((e) => e.id),
+    ['studio-voice', 'reverb', 'adult-man']
+  );
+
+  // Toggle reverb off, verify reverbMix drops to 0 while others stay active
+  manager.toggleEffectEnabled('reverb');
+  assert.equal(mock.getLastParams().reverbMix, 0);
+  assert.ok(mock.getLastParams().compressorAmount > 0.5);
+
+  // Remove studio-voice and verify it leaves the rack cleanly
+  manager.removeEffect('studio-voice');
+  assert.deepEqual(
+    manager.getActiveEffects().map((e) => e.id),
+    ['reverb', 'adult-man']
+  );
+
+  // Switching back to single mode collapses to the latest active effect
+  manager.setEffectMode('single');
+  assert.equal(manager.getActiveEffects().length, 1);
+  assert.equal(manager.getActiveEffectId(), 'adult-man');
+});
+
+test('applyPreset activates preset effects and applies preset DSP parameters cleanly', async () => {
+  const mock = createMockEngine();
+  const manager = new AudioEffectManager(mock.adapter);
+
+  const youtube = STUDIO_PRESETS.find((p) => p.id === 'preset-youtube')!;
+  const params = await manager.applyPreset(youtube);
+
+  assert.equal(manager.getMode(), 'multi');
+  assert.deepEqual(
+    manager.getActiveEffects().map((e) => e.id),
+    ['studio-voice', 'de-esser']
+  );
+  assert.ok(params.voiceClarity >= 5.5);
+  assert.equal(params.limiterEnabled, true);
 });

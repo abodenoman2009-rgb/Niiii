@@ -14,6 +14,7 @@ interface DspGraph {
   highpass: BiquadFilterNode;
   lowpass: BiquadFilterNode;
   bassShelf: BiquadFilterNode;
+  midPeak: BiquadFilterNode;
   trebleShelf: BiquadFilterNode;
   clarityPeak: BiquadFilterNode;
   eq60: BiquadFilterNode;
@@ -32,6 +33,15 @@ interface DspGraph {
   chorusLfo: OscillatorNode;
   chorusLfoGain: GainNode;
   chorusWetGain: GainNode;
+  flangerDelay: DelayNode;
+  flangerFeedbackGain: GainNode;
+  flangerLfo: OscillatorNode;
+  flangerLfoGain: GainNode;
+  flangerWetGain: GainNode;
+  phaserStages: BiquadFilterNode[];
+  phaserLfo: OscillatorNode;
+  phaserLfoGain: GainNode;
+  phaserWetGain: GainNode;
   convolver: ConvolverNode;
   reverbWetGain: GainNode;
   masterGain: GainNode;
@@ -111,7 +121,7 @@ export class StudioAudioEngine {
     }
   }
 
-  private async createDspGraph(ctx: BaseAudioContext, isRealtime: boolean): Promise<DspGraph> {
+  private async createDspGraph(ctx: BaseAudioContext, _isRealtime: boolean): Promise<DspGraph> {
     const input = ctx.createGain();
     const output = ctx.createGain();
 
@@ -147,6 +157,11 @@ export class StudioAudioEngine {
     const bassShelf = ctx.createBiquadFilter();
     bassShelf.type = 'lowshelf';
     bassShelf.frequency.value = 115;
+
+    const midPeak = ctx.createBiquadFilter();
+    midPeak.type = 'peaking';
+    midPeak.frequency.value = 1050;
+    midPeak.Q.value = 0.85;
 
     const trebleShelf = ctx.createBiquadFilter();
     trebleShelf.type = 'highshelf';
@@ -184,8 +199,8 @@ export class StudioAudioEngine {
     const limiter = ctx.createDynamicsCompressor();
     limiter.threshold.value = -1;
     limiter.ratio.value = 1;
-    limiter.attack.value = 0.002;
-    limiter.release.value = 0.06;
+    limiter.attack.value = 0.0015;
+    limiter.release.value = 0.055;
 
     // Chain series core
     const firstStage: AudioNode = workletNode ?? highpass;
@@ -196,7 +211,8 @@ export class StudioAudioEngine {
 
     highpass.connect(lowpass);
     lowpass.connect(bassShelf);
-    bassShelf.connect(trebleShelf);
+    bassShelf.connect(midPeak);
+    midPeak.connect(trebleShelf);
     trebleShelf.connect(clarityPeak);
     clarityPeak.connect(eq60);
     eq60.connect(eq250);
@@ -206,10 +222,11 @@ export class StudioAudioEngine {
     eq12k.connect(waveShaper);
     waveShaper.connect(compressor);
 
-    // Parallel spatial sends after compressor
+    // Parallel spatial & modulation sends after compressor
     const dryGain = ctx.createGain();
     dryGain.gain.value = 1;
 
+    // 1. Echo / Delay send
     const echoDelayNode = ctx.createDelay(1.5);
     echoDelayNode.delayTime.value = 0.28;
     const echoFeedbackGain = ctx.createGain();
@@ -221,6 +238,7 @@ export class StudioAudioEngine {
     echoFeedbackGain.connect(echoDelayNode);
     echoDelayNode.connect(echoWetGain);
 
+    // 2. Chorus send
     const chorusDelay = ctx.createDelay(0.1);
     chorusDelay.delayTime.value = 0.018;
     const chorusLfo = ctx.createOscillator();
@@ -236,6 +254,53 @@ export class StudioAudioEngine {
     chorusDelay.connect(chorusWetGain);
     chorusLfo.start(0);
 
+    // 3. Flanger send (short 1-6ms comb delay with feedback)
+    const flangerDelay = ctx.createDelay(0.05);
+    flangerDelay.delayTime.value = 0.0032;
+    const flangerFeedbackGain = ctx.createGain();
+    flangerFeedbackGain.gain.value = 0.52;
+    const flangerLfo = ctx.createOscillator();
+    flangerLfo.type = 'sine';
+    flangerLfo.frequency.value = 0.45;
+    const flangerLfoGain = ctx.createGain();
+    flangerLfoGain.gain.value = 0;
+    const flangerWetGain = ctx.createGain();
+    flangerWetGain.gain.value = 0;
+
+    flangerLfo.connect(flangerLfoGain);
+    flangerLfoGain.connect(flangerDelay.delayTime);
+    flangerDelay.connect(flangerFeedbackGain);
+    flangerFeedbackGain.connect(flangerDelay);
+    flangerDelay.connect(flangerWetGain);
+    flangerLfo.start(0);
+
+    // 4. 4-Stage Phaser send
+    const phaserStages: BiquadFilterNode[] = [360, 720, 1440, 2880].map((freq) => {
+      const ap = ctx.createBiquadFilter();
+      ap.type = 'allpass';
+      ap.frequency.value = freq;
+      ap.Q.value = 1.2;
+      return ap;
+    });
+    for (let i = 0; i < phaserStages.length - 1; i++) {
+      phaserStages[i].connect(phaserStages[i + 1]);
+    }
+    const phaserLfo = ctx.createOscillator();
+    phaserLfo.type = 'sine';
+    phaserLfo.frequency.value = 0.7;
+    const phaserLfoGain = ctx.createGain();
+    phaserLfoGain.gain.value = 0;
+    const phaserWetGain = ctx.createGain();
+    phaserWetGain.gain.value = 0;
+
+    for (const stage of phaserStages) {
+      phaserLfo.connect(phaserLfoGain);
+      phaserLfoGain.connect(stage.frequency);
+    }
+    phaserStages[phaserStages.length - 1].connect(phaserWetGain);
+    phaserLfo.start(0);
+
+    // 5. Convolution Reverb send
     const convolver = ctx.createConvolver();
     const reverbWetGain = ctx.createGain();
     reverbWetGain.gain.value = 0;
@@ -249,12 +314,16 @@ export class StudioAudioEngine {
     compressor.connect(dryGain);
     compressor.connect(echoDelayNode);
     compressor.connect(chorusDelay);
+    compressor.connect(flangerDelay);
+    compressor.connect(phaserStages[0]);
     compressor.connect(convolver);
 
     const masterGain = ctx.createGain();
     dryGain.connect(limiter);
     echoWetGain.connect(limiter);
     chorusWetGain.connect(limiter);
+    flangerWetGain.connect(limiter);
+    phaserWetGain.connect(limiter);
     reverbWetGain.connect(limiter);
     limiter.connect(masterGain);
     masterGain.connect(processedWetGain);
@@ -268,6 +337,7 @@ export class StudioAudioEngine {
       highpass,
       lowpass,
       bassShelf,
+      midPeak,
       trebleShelf,
       clarityPeak,
       eq60,
@@ -286,6 +356,15 @@ export class StudioAudioEngine {
       chorusLfo,
       chorusLfoGain,
       chorusWetGain,
+      flangerDelay,
+      flangerFeedbackGain,
+      flangerLfo,
+      flangerLfoGain,
+      flangerWetGain,
+      phaserStages,
+      phaserLfo,
+      phaserLfoGain,
+      phaserWetGain,
       convolver,
       reverbWetGain,
       masterGain,
@@ -326,17 +405,25 @@ export class StudioAudioEngine {
       };
       setWp('pitchSemitones', params.pitch);
       setWp('noiseReduction', params.noiseReduction);
+      setWp('gateThreshold', params.gateThreshold ?? 0);
+      setWp('deEsser', params.deEsser ?? 0);
+      setWp('autoLeveling', params.autoLeveling ?? 0);
+      setWp('exciter', params.exciter ?? 0);
       setWp('ringModFreq', params.ringModFreq);
       setWp('ringModMix', params.ringModMix);
       setWp('drive', params.distortion);
       setWp('vibratoRate', params.vibratoRate);
       setWp('vibratoDepth', params.vibratoDepth);
+      setWp('tremoloRate', params.tremoloRate ?? 0);
+      setWp('tremoloDepth', params.tremoloDepth ?? 0);
+      setWp('stereoWidth', params.stereoWidth ?? 1);
       setWp('bypass', bypass ? 1 : 0);
     }
 
     setSmooth(graph.highpass.frequency, clamp(params.highpassHz, 20, 1200));
     setSmooth(graph.lowpass.frequency, clamp(params.lowpassHz, 350, 20000));
     setSmooth(graph.bassShelf.gain, clamp(params.bass, -12, 12));
+    setSmooth(graph.midPeak.gain, clamp(params.mid ?? 0, -12, 12));
     setSmooth(graph.trebleShelf.gain, clamp(params.treble, -12, 12));
     setSmooth(graph.clarityPeak.gain, clamp(params.voiceClarity, 0, 12));
 
@@ -368,6 +455,17 @@ export class StudioAudioEngine {
     setSmooth(graph.chorusLfoGain.gain, params.chorusMix > 0.01 ? 0.005 : 0);
     setSmooth(graph.chorusWetGain.gain, clamp(params.chorusMix, 0, 1));
 
+    const flangerMix = clamp(params.flangerMix ?? 0, 0, 1);
+    setSmooth(graph.flangerLfo.frequency, clamp(params.flangerRate ?? 0.45, 0.1, 4));
+    setSmooth(graph.flangerLfoGain.gain, flangerMix > 0.01 ? 0.0022 : 0);
+    setSmooth(graph.flangerFeedbackGain.gain, flangerMix > 0.01 ? 0.52 : 0);
+    setSmooth(graph.flangerWetGain.gain, flangerMix * 0.75);
+
+    const phaserMix = clamp(params.phaserMix ?? 0, 0, 1);
+    setSmooth(graph.phaserLfo.frequency, clamp(params.phaserRate ?? 0.7, 0.1, 5));
+    setSmooth(graph.phaserLfoGain.gain, phaserMix > 0.01 ? 450 : 0);
+    setSmooth(graph.phaserWetGain.gain, phaserMix * 0.85);
+
     if (Math.abs(graph.lastDecay - params.reverbDecay) > 0.15) {
       graph.lastDecay = params.reverbDecay;
       const [irL, irR] = generateImpulseResponseSamples(
@@ -397,7 +495,7 @@ export class StudioAudioEngine {
   }
 
   /**
-   * Immediately flushes Worklet delay/pitch ring buffers and delay/reverb feedback tails
+   * Immediately flushes Worklet delay/pitch ring buffers and delay/reverb/flanger/phaser feedback tails
    * so switching effects produces zero audio bleed from the previous effect.
    */
   resetDspState() {
@@ -410,14 +508,18 @@ export class StudioAudioEngine {
       // ignore if worklet not active
     }
     try {
-      g.echoFeedbackGain.gain.cancelScheduledValues(now);
-      g.echoFeedbackGain.gain.setValueAtTime(0, now);
-      g.echoWetGain.gain.cancelScheduledValues(now);
-      g.echoWetGain.gain.setValueAtTime(0, now);
-      g.reverbWetGain.gain.cancelScheduledValues(now);
-      g.reverbWetGain.gain.setValueAtTime(0, now);
-      g.chorusWetGain.gain.cancelScheduledValues(now);
-      g.chorusWetGain.gain.setValueAtTime(0, now);
+      for (const param of [
+        g.echoFeedbackGain.gain,
+        g.echoWetGain.gain,
+        g.reverbWetGain.gain,
+        g.chorusWetGain.gain,
+        g.flangerFeedbackGain.gain,
+        g.flangerWetGain.gain,
+        g.phaserWetGain.gain,
+      ]) {
+        param.cancelScheduledValues(now);
+        param.setValueAtTime(0, now);
+      }
     } catch {
       // ignore
     }
@@ -483,6 +585,8 @@ export class StudioAudioEngine {
 
     if (useDspGraph && this.liveGraph) {
       source.connect(this.liveGraph.input);
+    } else if (this.analyser) {
+      source.connect(this.analyser);
     } else {
       source.connect(ctx.destination);
     }
@@ -653,17 +757,30 @@ export class StudioAudioEngine {
 
   /**
    * Renders the entire multi-track timeline + active DSP graph offline into a stereo AudioBuffer
-   * for real local WAV/MP3/AAC/MP4/WEBM export.
+   * with selectable sample rate, master output gain, and anti-clipping peak limiter.
    */
   async renderOfflineMix(
     tracks: TimelineTrack[],
     clips: TimelineClip[],
     getBuffer: (assetId: string) => AudioBuffer | undefined,
     params: DspParams,
-    bypass: boolean
+    bypass: boolean,
+    exportConfig?: {
+      sampleRate?: 44100 | 48000 | 96000;
+      masterVolume?: number;
+      preventClipping?: boolean;
+    }
   ): Promise<AudioBuffer> {
-    const sampleRate = 44100;
-    const speed = clamp(params.speed, 0.5, 2.0);
+    const sampleRate = exportConfig?.sampleRate ?? 44100;
+    const masterMultiplier = clamp(exportConfig?.masterVolume ?? 1, 0.1, 2);
+    const preventClipping = exportConfig?.preventClipping ?? true;
+    const effectiveExportParams: DspParams = {
+      ...params,
+      volume: clamp(params.volume * masterMultiplier, 0, 2),
+      limiterEnabled: params.limiterEnabled || preventClipping,
+    };
+
+    const speed = clamp(effectiveExportParams.speed, 0.5, 2.0);
     let maxEnd = 0;
     for (const track of tracks) {
       if (track.type === 'video') continue;
@@ -673,7 +790,8 @@ export class StudioAudioEngine {
         }
       }
     }
-    const tailSec = params.reverbMix > 0.05 || params.echoMix > 0.05 ? 1.2 : 0.15;
+    const tailSec =
+      effectiveExportParams.reverbMix > 0.05 || effectiveExportParams.echoMix > 0.05 ? 1.2 : 0.15;
     const totalSeconds = Math.max(1, maxEnd / speed + tailSec);
     const totalFrames = Math.ceil(totalSeconds * sampleRate);
 
@@ -687,7 +805,7 @@ export class StudioAudioEngine {
     }
 
     const graph = await this.createDspGraph(offlineCtx, false);
-    this.applyParamsToGraph(graph, params, bypass);
+    this.applyParamsToGraph(graph, effectiveExportParams, bypass, true);
     graph.output.connect(offlineCtx.destination);
 
     const anySolo = tracks.some((t) => t.solo);
@@ -728,7 +846,26 @@ export class StudioAudioEngine {
       }
     }
 
-    return offlineCtx.startRendering();
+    const rendered = await offlineCtx.startRendering();
+    if (preventClipping) {
+      // Soft brickwall ceiling at -0.3 dBFS (0.966) so exported WAV/MP3 never digitally clips
+      const ceiling = 0.966;
+      for (let ch = 0; ch < rendered.numberOfChannels; ch++) {
+        const data = rendered.getChannelData(ch);
+        let peak = 0;
+        for (let i = 0; i < data.length; i++) {
+          const a = Math.abs(data[i]);
+          if (a > peak) peak = a;
+        }
+        if (peak > ceiling) {
+          const scale = ceiling / peak;
+          for (let i = 0; i < data.length; i++) {
+            data[i] *= scale;
+          }
+        }
+      }
+    }
+    return rendered;
   }
 }
 

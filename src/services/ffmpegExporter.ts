@@ -125,7 +125,12 @@ export async function exportProjectLocally(params: {
     clips,
     (id) => bufferMap.get(id),
     dspParams,
-    bypassDsp
+    bypassDsp,
+    {
+      sampleRate: options.sampleRate,
+      masterVolume: options.masterVolume,
+      preventClipping: options.preventClipping,
+    }
   );
 
   const ch0 = mixedAudioBuffer.getChannelData(0);
@@ -169,14 +174,15 @@ export async function exportProjectLocally(params: {
       const outFile = `output.${ext}`;
       const args =
         options.format === 'aac'
-          ? ['-i', 'mix.wav', '-c:a', 'aac', '-b:a', `${options.audioBitrateKbps}k`, outFile]
-          : ['-i', 'mix.wav', '-c:a', 'libmp3lame', '-b:a', `${options.audioBitrateKbps}k`, outFile];
+          ? ['-i', 'mix.wav', '-ar', String(options.sampleRate), '-c:a', 'aac', '-b:a', `${options.audioBitrateKbps}k`, outFile]
+          : ['-i', 'mix.wav', '-ar', String(options.sampleRate), '-c:a', 'libmp3lame', '-b:a', `${options.audioBitrateKbps}k`, outFile];
 
       const code = await ffmpeg.exec(args);
       if (code !== 0) throw new Error(`فشل ترميز الصوت (${options.format.toUpperCase()}) في FFmpeg.`);
 
       const outData = await ffmpeg.readFile(outFile);
       const outBytes = outData instanceof Uint8Array ? outData : new TextEncoder().encode(String(outData));
+      await ffmpeg.deleteFile(outFile).catch(() => {});
       if (outBytes.byteLength < 128) {
         throw new Error('الملف المصدّر غير مكتمل أو فارغ.');
       }
@@ -192,7 +198,7 @@ export async function exportProjectLocally(params: {
       };
     }
 
-    // Video export (MP4 or WEBM)
+    // Video export (MP4 or WEBM) with Audio Replacement / High-Quality Video Preservation
     const videoClip = clips.find((c) => {
       const tr = tracks.find((t) => t.id === c.trackId);
       return tr?.type === 'video' && !c.muted;
@@ -208,36 +214,65 @@ export async function exportProjectLocally(params: {
       const inVideo = `source_vid.${inExt}`;
       await ffmpeg.writeFile(inVideo, await fetchFile(videoAsset.blob));
 
-      const videoArgs =
-        outExt === 'webm'
-          ? [
-              '-i', inVideo,
-              '-i', 'mix.wav',
-              '-map', '0:v:0',
-              '-map', '1:a:0',
-              '-vf', `scale=${scaleStr}:force_original_aspect_ratio=decrease,pad=${scaleStr}:(ow-iw)/2:(oh-ih)/2`,
-              '-r', String(options.fps),
-              '-c:v', 'libvpx',
-              '-b:v', '1800k',
-              '-c:a', 'libvorbis',
-              '-shortest',
-              outFile,
-            ]
-          : [
-              '-i', inVideo,
-              '-i', 'mix.wav',
-              '-map', '0:v:0',
-              '-map', '1:a:0',
-              '-vf', `scale=${scaleStr}:force_original_aspect_ratio=decrease,pad=${scaleStr}:(ow-iw)/2:(oh-ih)/2`,
-              '-r', String(options.fps),
-              '-c:v', 'libx264',
-              '-preset', 'ultrafast',
-              '-pix_fmt', 'yuv420p',
-              '-c:a', 'aac',
-              '-b:a', `${options.audioBitrateKbps}k`,
-              '-shortest',
-              outFile,
-            ];
+      const canCopyStream =
+        options.preserveVideoQuality &&
+        ((outExt === 'mp4' && (inExt === 'mp4' || inExt === 'mov' || inExt === 'm4v')) ||
+          (outExt === 'webm' && inExt === 'webm'));
+
+      let videoArgs: string[];
+      if (canCopyStream) {
+        videoArgs =
+          outExt === 'webm'
+            ? [
+                '-i', inVideo,
+                '-i', 'mix.wav',
+                '-map', '0:v:0',
+                '-map', '1:a:0',
+                '-c:v', 'copy',
+                '-ar', String(options.sampleRate),
+                '-c:a', 'libvorbis',
+                '-shortest',
+                outFile,
+              ]
+            : [
+                '-i', inVideo,
+                '-i', 'mix.wav',
+                '-map', '0:v:0',
+                '-map', '1:a:0',
+                '-c:v', 'copy',
+                '-ar', String(options.sampleRate),
+                '-c:a', 'aac',
+                '-b:a', `${options.audioBitrateKbps}k`,
+                '-shortest',
+                outFile,
+              ];
+      } else {
+        const qualityFlags =
+          outExt === 'webm'
+            ? ['-c:v', 'libvpx', '-crf', options.preserveVideoQuality ? '18' : '24', '-b:v', options.preserveVideoQuality ? '4000k' : '1800k']
+            : ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', options.preserveVideoQuality ? '18' : '22', '-pix_fmt', 'yuv420p'];
+
+        const audioFlags =
+          outExt === 'webm'
+            ? ['-ar', String(options.sampleRate), '-c:a', 'libvorbis']
+            : ['-ar', String(options.sampleRate), '-c:a', 'aac', '-b:a', `${options.audioBitrateKbps}k`];
+
+        const filterFlags = options.preserveVideoQuality
+          ? []
+          : ['-vf', `scale=${scaleStr}:force_original_aspect_ratio=decrease,pad=${scaleStr}:(ow-iw)/2:(oh-ih)/2`, '-r', String(options.fps)];
+
+        videoArgs = [
+          '-i', inVideo,
+          '-i', 'mix.wav',
+          '-map', '0:v:0',
+          '-map', '1:a:0',
+          ...filterFlags,
+          ...qualityFlags,
+          ...audioFlags,
+          '-shortest',
+          outFile,
+        ];
+      }
 
       const code = await ffmpeg.exec(videoArgs);
       await ffmpeg.deleteFile(inVideo).catch(() => {});
@@ -245,7 +280,6 @@ export async function exportProjectLocally(params: {
         throw new Error(`فشل تصدير الفيديو (${outExt.toUpperCase()}). قد تكون الدقة أو الذاكرة أعلى من قدرة المتصفح.`);
       }
     } else {
-      // No video asset imported -> render audio with clean studio dark background frame into video container
       const args =
         outExt === 'webm'
           ? [
@@ -253,6 +287,7 @@ export async function exportProjectLocally(params: {
               '-i', `color=c=0x0B0E14:s=${scaleStr.replace(':', 'x')}:r=${options.fps}`,
               '-i', 'mix.wav',
               '-c:v', 'libvpx',
+              '-ar', String(options.sampleRate),
               '-c:a', 'libvorbis',
               '-shortest',
               outFile,
@@ -264,6 +299,7 @@ export async function exportProjectLocally(params: {
               '-c:v', 'libx264',
               '-preset', 'ultrafast',
               '-pix_fmt', 'yuv420p',
+              '-ar', String(options.sampleRate),
               '-c:a', 'aac',
               '-b:a', `${options.audioBitrateKbps}k`,
               '-shortest',
