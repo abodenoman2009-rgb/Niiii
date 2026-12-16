@@ -1,11 +1,46 @@
-<div align="center">
+# Audio Studio Pro
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+استوديو صوت وفيديو احترافي مجاني ومفتوح المصدر يعمل بالكامل داخل المتصفح بمعالجة DSP حقيقية عبر Web Audio API وAudioWorklet، مع محرر متعدد المسارات، مكتبة فلاتر ومؤثرات، تصدير محلي عبر FFmpeg.wasm، وحفظ محلي عبر IndexedDB، بالإضافة إلى خادم اختياري للحسابات ومزامنة إعدادات المشاريع باستخدام Node.js وExpress وPostgreSQL وPrisma.
 
-  <h1>Built with AI Studio</h2>
+## المزايا الرئيسية
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+- **معالجة صوتية حقيقية (Web Audio API + AudioWorklet)**: تغيير الطبقة الصوتية (Pitch Shifting) دون تسريع الزمن، بوابة تقليل الضوضاء التكيفية، تضمين حلقي (Robot/Alien)، معادل 5 نطاقات (EQ)، ضاغط ومحدد، صدى (Echo)، ريفيرب (ConvolverNode)، وكورس.
+- **32 فلتراً صوتياً قابلاً للدمج والتعديل**: فلاتر بشرية (10)، فلاتر استوديو (10)، ومؤثرات صوتية (12)، مع مقارنة فورية بين الصوت الأصلي والمعدّل (A/B) وحفظ الإعدادات المفضلة.
+- **محرر متعدد المسارات (Timeline)**: مسار فيديو رئيسي، مسار صوت الفيديو مع ميزة استخراج وفصل الصوت، مسارات موسيقى، ومسارات مؤثرات، مع القص، التقسيم، التحريك، الدمج، التكرار، Fade In/Out، وكتم الصوت.
+- **مكتبة مؤثرات صوتية مجانية**: 9 أقسام مولّدة برمجياً بالكامل (سينمائية، رعب وتشويق، انتقالات، ضحك، تصفيق، طبيعة، مطر ورياح، إشعارات، مؤثرات الفيديو القصير).
+- **تصدير محلي عبر FFmpeg.wasm**: دعم WAV وMP3 وAAC وMP4 وWEBM بدقة 720p / 1080p / 2K / 4K مع التحقق الفعلي من الملف الناتج.
+- **خصوصية كاملة ودعم العمل دون إنترنت (PWA)**: الملفات تبقى على جهاز المستخدم في IndexedDB، مع Service Worker لتشغيل الاستوديو دون اتصال.
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## التشغيل المحلي (Local Development)
 
-</div>
+### 1. التشغيل السريع (بدون قاعدة بيانات خارجية)
+```bash
+npm install
+npx prisma generate
+npm run dev
+```
+افتح المتصفح على: `http://localhost:3000`
+
+### 2. التشغيل الكامل مع PostgreSQL عبر Docker Compose
+```bash
+cp .env.example .env
+docker compose up --build
+```
+
+## النشر على Railway
+
+1. أنشئ مشروعاً جديداً على [Railway](https://railway.app) واربط مستودع الكود.
+2. أضف خدمة **PostgreSQL** من داخل لوحة Railway.
+3. أضف المتغيرات البيئية في خدمة التطبيق:
+   - `DATABASE_URL` (اربطها بمتغير PostgreSQL في Railway)
+   - `JWT_SECRET` (نص عشوائي قوي من 64 حرفاً)
+   - `NODE_ENV=production`
+4. سيستخدم Railway ملف `Dockerfile` و`railway.json` تلقائياً لتطبيق مخطط Prisma (`prisma db push`) وتشغيل الخادم على المنفذ المطلوب.
+
+## الاختبارات
+
+```bash
+npm test
+npm run lint
+npm run build
+```

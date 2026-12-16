@@ -1,0 +1,45 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id              String          @id @default(cuid())
+  email           String          @unique
+  name            String
+  passwordHash    String
+  recoveryKeyHash String
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+  projects        StudioProject[]
+  presets         FilterPreset[]
+}
+
+model StudioProject {
+  id           String   @id @default(cuid())
+  userId       String
+  localId      String
+  name         String
+  settingsJson Json
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, localId])
+  @@index([userId, updatedAt])
+}
+
+model FilterPreset {
+  id         String   @id @default(cuid())
+  userId     String
+  name       String
+  presetJson Json
+  createdAt  DateTime @default(now())
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
